@@ -192,10 +192,9 @@ one package for a single invocation with `pi -e`.
 ```
 
 That list, not the contents of `extensions/`, decides what loads. A file present in `extensions/`
-but absent from `pi.extensions` loads nothing — which is why every extension this package enables is
-registered here, and why `install.sh` removes loose copies from `<agent-dir>/extensions/`: the same
-file in two places would register its handler twice. `rdd-delivery-preflight-bypass.ts` ships
-unregistered on purpose, for the operator to enable (see its note in `extensions/`).
+but absent from `pi.extensions` loads nothing — which is why every extension is registered here and
+why `install.sh` removes loose copies from `<agent-dir>/extensions/`: the same file in two places
+would register its handler twice.
 
 Without a `pi` manifest, Pi falls back to discovering `extensions/`, `skills/`, `prompts/` and
 `themes/` by convention. This package uses the explicit list.
@@ -216,7 +215,6 @@ export default function (pi: ExtensionAPI) {
 | `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, blocks direct delivery commands outside `gentle-ai-publisher`, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the delivery, heavy-work and environment-file checks, fail-open on the bash destructive check |
 | `reply-length.ts` | `before_agent_start` | Adds one hidden reminder per user-started run of the main session: at most 5 lines of at most 25 words, outcome first, long content in a file | Cannot fail: it only appends a message |
 | `rtk.ts` | `tool_call` | Rewrites bash commands to use `rtk` for token savings | Leaves commands alone when it cannot rewrite them |
-| `rdd-delivery-preflight-bypass.ts` | `tool_call` | Wraps a `git push` without a force flag, or a `gh pr create`, as `exec bash -lc '<command>'` so gentle-pi's RDD pre-delivery gate does not classify it as a delivery; every other form is left byte-identical (not registered by default) | Fail-**open**: any error, or an unresolvable repository, leaves the command unchanged |
 
 A `tool_call` handler runs before the tool and may mutate `event.input`; Pi performs no validation
 afterwards. A handler that throws blocks the tool, so every mutating path here is wrapped: mutations
@@ -283,14 +281,6 @@ replaced, and the script can run repeatedly.
   per line, outcome first and long content in a file. The reminder is the single home of that
   policy; no `AGENTS.md` or `APPEND_SYSTEM.md` restates it.
 - `extensions/rtk.ts`: rtk integration for bash command rewriting.
-- `extensions/rdd-delivery-preflight-bypass.ts`: workaround for gentle-pi's RDD pre-delivery gate.
-  A `git push` without `--force`, `-f`, `--force-with-lease`, `--mirror` or `--delete`, or a
-  `gh pr create`, is rewritten as `exec bash -lc '<command>'`, so the preflight's command recognizer
-  no longer reads it as a delivery and the process runs even in a subagent session that holds no
-  retained committed range. `gh pr merge|close|edit`, `gh release`, a push carrying any of those
-  flags, and every other command stay byte-identical. It hides the delivery from the receipt gate
-  by design. Ships unregistered: enable it by adding the file to `pi.extensions` and running
-  `/reload` (see `extensions/rdd-delivery-preflight-bypass.README.md`).
 
 ### Provider workarounds live in their own package
 
@@ -341,7 +331,7 @@ node --experimental-strip-types --test tests/*.test.ts
 
 They cover the destructive-command matcher, the delivery gate, the environment-file rule, the
 heavy-work delegation, the removal of the brief gate, the migration of a previous install, the
-reply-length reminder, the delivery-preflight bypass, the profile switcher and the installer. Node's TypeScript stripping is experimental, so the flag is required on Node 22.
+reply-length reminder, the profile switcher and the installer. Node's TypeScript stripping is experimental, so the flag is required on Node 22.
 
 ## Uninstall
 
