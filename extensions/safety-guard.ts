@@ -1,11 +1,11 @@
 // Safety guard — tool_call checks for pi sessions and their subagents.
 //
 // 1. bash: blocks destructive commands (container/volume deletion, the prunes that
-//    remove volumes, compose down -v, git reset --hard, force push, the `--delete`,
-//    `--mirror` and refspec-deleting (`:branch`, `+branch`, `+sha:branch`) push forms,
-//    git clean -f, sudo). Matches anywhere in the command line, so chains and
-//    `git -C <path>` forms are caught. Two rows are relaxed by an explicit form: a
-//    `docker volume rm` whose command line carries the literal token
+//    remove volumes, compose down -v, git reset --hard, the blind force push (`--force`,
+//    `-f`), the `--delete`, `--mirror` and refspec-deleting (`:branch`, `+branch`,
+//    `+sha:branch`) push forms, git clean -f, sudo). Matches anywhere in the command
+//    line, so chains and `git -C <path>` forms are caught. Two rows are relaxed by an
+//    explicit form: a `docker volume rm` whose command line carries the literal token
 //    `GUARD_ALLOW=volume-rm`, and `docker system prune` / `docker builder prune`
 //    without `-v` or `--volumes`. This check stays fail-open: an internal error passes
 //    the call.
@@ -22,8 +22,10 @@
 //
 // Delivery is not gated: a non-force `git push` and `gh pr create|merge|edit` are
 // allowed in any session. The destructive table above still blocks the command forms
-// it names: force, `--delete`, `--mirror` and refspec-deleting (`:branch`, `+branch`,
-// `+sha:branch`) pushes stay blocked.
+// it names: the blind force, `--delete`, `--mirror` and refspec-deleting (`:branch`,
+// `+branch`, `+sha:branch`) pushes stay blocked. `--force-with-lease` is allowed: the
+// lease re-checks the remote before overwriting and refuses when it moved, so it cannot
+// destroy a commit the operator has not seen, unlike the blind force.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 
@@ -38,7 +40,9 @@ const DESTRUCTIVE: Array<[RegExp, string]> = [
   [/\bdocker\s+(system|builder)\s+prune\b[^;&|]*\s(-v|--volumes)\b/, "docker prune"],
   [/\bdocker\s+compose\b[^;&|]*\bdown\b[^;&|]*\s(-v|--volumes)\b/, "docker compose down -v"],
   [/\bgit\b[^;&|]*\breset\s+--hard\b/, "git reset --hard"],
-  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
+  // Only the blind force blocks: the lease re-checks the remote, so it cannot destroy
+  // a commit the operator has not seen.
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force(?!-with-lease)\b|-f\b)/, "git push --force"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--delete\b/, "git push --delete"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--mirror\b/, "git push --mirror"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(:\S|\+\S+)/, "git push :refspec"],

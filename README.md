@@ -268,9 +268,12 @@ replaced, and the script can run repeatedly.
 - `extensions/safety-guard.ts`: destructive-command blocker and environment-file rule. Delivery is
   not gated: any session may run a non-force `git push` and `gh pr create|merge|edit`, the
   orchestrator included. `b20ed00` removed the publisher-only delivery gate and `bb0b93f` closed the
-  refspec-delete hole, while the destructive table still blocks force publication, the delete flag,
-  the mirror flag, the refspec that deletes a remote ref (including its forced form) and every other
-  entry it names. Builds, test runs and container runs (`dotnet-in-docker.sh`,
+  refspec-delete hole, while the destructive table still blocks the blind force push, the delete
+  flag, the mirror flag, the refspec that deletes a remote ref (including its forced form) and
+  every other entry it names. `git push --force-with-lease` is allowed, with or without a value,
+  because the lease re-checks the remote before overwriting and refuses when it moved: it cannot
+  destroy a commit the operator has not seen, unlike the blind force.
+  Builds, test runs and container runs (`dotnet-in-docker.sh`,
   `docker run|build|exec`, `docker compose up|run|build|exec`) are blocked in the orchestrator and
   allowed in subagents, and read-only docker queries stay allowed. Checks cover `bash`,
   `bash_background` and `monitor`. A command that names an environment file (`.env` or `.env.*`,

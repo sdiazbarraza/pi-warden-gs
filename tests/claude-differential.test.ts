@@ -57,6 +57,9 @@ const CORPUS: string[] = [
   "git reset --hard",
   "git push --force origin main",
   "git push --force-with-lease origin main",
+  "git push --force-with-lease=main:0f1e2d3c origin main",
+  "git push --force-with-lease --dry-run origin main",
+  "git push --force=x origin main",
   "git push -f origin main",
   "git -C /tmp push --force",
   "git push origin --delete issue/5-a",
@@ -274,6 +277,23 @@ test("both hosts relax the four allowed forms and block their counterparts", () 
     assert.equal(claudeDestructiveMatch(command), destructive, `claude destructive: ${command}`)
     assert.equal(piHeavyMatch(command), heavy, `pi heavy: ${command}`)
     assert.equal(claudeHeavyMatch(command), heavy, `claude heavy: ${command}`)
+  }
+})
+
+// The lease force is allowed and the blind force stays blocked, in both implementations: the
+// lease re-checks the remote before overwriting, the blind force does not.
+test("both hosts allow the lease force and block the blind force", () => {
+  const cases: Array<[string, string | null]> = [
+    ["git push --force-with-lease origin main", null],
+    ["git push --force-with-lease=main:0f1e2d3c origin main", null],
+    ["git push --force-with-lease --dry-run origin main", null],
+    ["git push --force origin main", "git push --force"],
+    ["git push -f origin main", "git push --force"],
+    ["git push --force=x origin main", "git push --force"],
+  ]
+  for (const [command, label] of cases) {
+    assert.equal(piDestructiveMatch(command), label, `pi destructive: ${command}`)
+    assert.equal(claudeDestructiveMatch(command), label, `claude destructive: ${command}`)
   }
 })
 

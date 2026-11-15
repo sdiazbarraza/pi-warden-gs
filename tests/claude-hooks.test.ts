@@ -150,6 +150,35 @@ test("still blocks force push and docker volume rm in the main session", () => {
   assert.equal(deniedReason(volume.stdout), DESTRUCTIVE_BLOCKED("docker volume rm"))
 })
 
+// The blind force overwrites whatever the remote holds. `--force-with-lease` re-checks the
+// remote first and refuses when it moved, so it cannot destroy a commit the operator has not
+// seen; only its refspec forms stay blocked. The lease variant is allowed with and without a
+// value, the blind force and the short `-f` form stay blocked.
+const LEASE_FORCE_PUSHES = [
+  "git push --force-with-lease origin main",
+  "git push --force-with-lease=main:0f1e2d3c origin main",
+  "git push --force-with-lease --dry-run origin main",
+]
+
+const BLIND_FORCE_PUSHES = [
+  "git push --force origin main",
+  "git push -f origin main",
+  "git push --force=x origin main",
+]
+
+test("allows the lease force push and blocks the blind force", () => {
+  for (const command of LEASE_FORCE_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+  for (const command of BLIND_FORCE_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("git push --force"), command)
+  }
+})
+
 // A refspec destroys remote refs without a flag: an empty source side deletes the branch
 // (`git push origin :branch`) and a force prefix overwrites it (`git push origin +branch`,
 // `git push origin +sha:branch`), so both hit the same row as `--delete`.

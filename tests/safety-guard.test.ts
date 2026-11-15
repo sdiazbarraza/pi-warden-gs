@@ -82,7 +82,7 @@ test("integration: a session may run a non-force push and the PR commands", asyn
   assert.equal((await fire("tool_call", shell("bash_background", "gh pr create --base master --head x")))?.block, undefined)
 })
 
-// The destructive table is untouched: the force form and volume removal still block.
+// The destructive table keeps the blind force and volume removal blocked.
 test("integration: force push and docker volume rm stay blocked", async () => {
   const { fire } = setup()
   const forced = await fire("tool_call", shell("bash", "git push --force origin main"))
@@ -91,6 +91,43 @@ test("integration: force push and docker volume rm stay blocked", async () => {
   const removed = await fire("tool_call", shell("bash", "docker volume rm data"))
   assert.equal(removed?.block, true)
   assert.match(removed?.reason ?? "", /docker volume rm/)
+})
+
+// The blind force overwrites whatever the remote holds. `--force-with-lease` re-checks the
+// remote first and refuses when it moved, so it cannot destroy a commit the operator has not
+// seen; only its refspec forms stay blocked. The lease variant is allowed with and without a
+// value, the blind force and the short `-f` form stay blocked.
+const LEASE_FORCE_PUSHES = [
+  "git push --force-with-lease origin main",
+  "git push --force-with-lease=main:0f1e2d3c origin main",
+  "git push --force-with-lease --dry-run origin main",
+]
+
+const BLIND_FORCE_PUSHES = [
+  "git push --force origin main",
+  "git push -f origin main",
+  "git push --force=x origin main",
+]
+
+test("destructiveMatch allows the lease force and blocks the blind force", () => {
+  for (const command of LEASE_FORCE_PUSHES) assert.equal(destructiveMatch(command), null, command)
+  for (const command of BLIND_FORCE_PUSHES) assert.equal(destructiveMatch(command), "git push --force", command)
+})
+
+test("integration: the lease force push passes and the blind force stays blocked", async () => {
+  const { fire } = setup()
+  for (const command of LEASE_FORCE_PUSHES) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+  for (const command of BLIND_FORCE_PUSHES) {
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true, command)
+    assert.equal(
+      out?.reason,
+      `safety-guard: "git push --force" is blocked. If the human explicitly authorized it, ask them to run it themselves.`,
+      command,
+    )
+  }
 })
 
 // The ref-destroying push forms have their own rows in the destructive table: they
