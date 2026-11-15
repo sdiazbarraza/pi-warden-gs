@@ -14,10 +14,12 @@ gentle-pi. Project rules belong in each project's AGENTS.md.
 - Run short read-only commands yourself (`git status/log/diff --stat`,
   `gh issue|pr view`, `ls`, `cat`) with bounded output and inline exit codes;
   use the runner only for Docker, long-running or state-changing commands.
-- `git push` and `gh pr create|merge|edit` run only through
-  `gentle-ai-publisher` (mode `"task"`, exact commands, human
-  authorization). This overrides the gentle-pi table that runs `git`/`gh`
-  inline; safety-guard blocks those commands everywhere else.
+- `git push` (non-force) and `gh pr create|merge|edit` run in any session,
+  the orchestrator included: safety-guard no longer gates delivery on
+  `gentle-ai-publisher`. It still blocks force publication, the delete flag,
+  the mirror flag, a refspec that deletes a remote ref (including its forced
+  form), and every other entry in its destructive table. Delivery still needs
+  the human's authorization.
 - Builds, test runs and container runs (`backend/scripts/dotnet-in-docker.sh`,
   `docker run|build|exec`, `docker compose up|run|build|exec`) run only in
   a subagent: delegate them to `gentle-ai-runner`, or `gentle-ai-worker-infra`

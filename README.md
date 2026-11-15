@@ -124,7 +124,7 @@ labels.
 
 | Hook | Event | What it does |
 | --- | --- | --- |
-| `safety-guard.mjs` | `PreToolUse` (`Bash`) | Blocks destructive commands, delivery commands outside the publisher, and heavy builds or container runs outside a subagent |
+| `safety-guard.mjs` | `PreToolUse` (`Bash`) | Blocks destructive commands — force publication, the delete and mirror flags, the refspec that deletes a remote ref — and heavy builds or container runs outside a subagent |
 | `reply-length.mjs` | `UserPromptSubmit` | Adds the reply-length reminder, in the main session only |
 | `rtk.mjs` | `PreToolUse` (`Bash`) | Rewrites the command through `rtk rewrite` |
 
@@ -138,9 +138,9 @@ transcript next to a `.meta.json` sibling that names the agent:
 ~/.claude/projects/<slug>/subagents/agent-<id>.meta.json   -> {"agentType":"gentle-ai-publisher",...}
 ```
 
-The main session has no such sibling. The hooks read `agentType` from it: the heavy-build gate
-applies only in the main session, and the delivery gate allows `git push` and `gh pr` only inside
-the `gentle-ai-publisher` subagent.
+The main session has no such sibling. The hooks read `agentType` from it, and the heavy-build gate
+applies only in the main session. Delivery is not gated: a non-force `git push` and
+`gh pr create|merge|edit` are allowed in the main session and in every subagent alike.
 
 ### The global prompt
 
@@ -212,7 +212,7 @@ export default function (pi: ExtensionAPI) {
 
 | Extension | Hooks | What it does | Failure mode |
 | --- | --- | --- | --- |
-| `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, blocks direct delivery commands outside `gentle-ai-publisher`, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the delivery, heavy-work and environment-file checks, fail-open on the bash destructive check |
+| `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, allows a non-force `git push` and the `gh pr` subcommands in any session, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the heavy-work and environment-file checks, fail-open on the bash destructive check |
 | `reply-length.ts` | `before_agent_start` | Adds one hidden reminder per user-started run of the main session: at most 5 lines of at most 25 words, outcome first, long content in a file | Cannot fail: it only appends a message |
 | `rtk.ts` | `tool_call` | Rewrites bash commands to use `rtk` for token savings | Leaves commands alone when it cannot rewrite them |
 
@@ -239,8 +239,8 @@ reports each removal:
 ./install.sh    # prints "removed ... (retired in 3.0.0: the brief-review gate)" for every stale asset
 ```
 
-What stays is the rest of the guard layer: the destructive-command blocker, the delivery gate, the
-environment-file rule, the heavy-work delegation and the reply-length reminder.
+What stays is the rest of the guard layer: the destructive-command blocker, the environment-file
+rule, the heavy-work delegation and the reply-length reminder.
 
 
 ### What `install.sh` puts where
@@ -265,10 +265,12 @@ replaced, and the script can run repeatedly.
 
 ### Extensions
 
-- `extensions/safety-guard.ts`: destructive-command blocker, delivery gate and environment-file rule.
-  `git push` and `gh pr create|merge|edit` run only inside `gentle-ai-publisher` — a gentle-pi child
-  whose definition carries `<!-- pi-warden-gs:agent=gentle-ai-publisher -->` — while the orchestrator
-  and other agents are blocked. Builds, test runs and container runs (`dotnet-in-docker.sh`,
+- `extensions/safety-guard.ts`: destructive-command blocker and environment-file rule. Delivery is
+  not gated: any session may run a non-force `git push` and `gh pr create|merge|edit`, the
+  orchestrator included. `b20ed00` removed the publisher-only delivery gate and `bb0b93f` closed the
+  refspec-delete hole, while the destructive table still blocks force publication, the delete flag,
+  the mirror flag, the refspec that deletes a remote ref (including its forced form) and every other
+  entry it names. Builds, test runs and container runs (`dotnet-in-docker.sh`,
   `docker run|build|exec`, `docker compose up|run|build|exec`) are blocked in the orchestrator and
   allowed in subagents, and read-only docker queries stay allowed. Checks cover `bash`,
   `bash_background` and `monitor`. A command that names an environment file (`.env` or `.env.*`,
@@ -329,9 +331,10 @@ you review with that family, and drop it once the upstream defects land.
 node --experimental-strip-types --test tests/*.test.ts
 ```
 
-They cover the destructive-command matcher, the delivery gate, the environment-file rule, the
-heavy-work delegation, the removal of the brief gate, the migration of a previous install, the
-reply-length reminder, the profile switcher and the installer. Node's TypeScript stripping is experimental, so the flag is required on Node 22.
+They cover the destructive-command matcher, the delivery commands now allowed in any session, the
+environment-file rule, the heavy-work delegation, the removal of the brief gate, the migration of a
+previous install, the reply-length reminder, the profile switcher and the installer. Node's
+TypeScript stripping is experimental, so the flag is required on Node 22.
 
 ## Uninstall
 
