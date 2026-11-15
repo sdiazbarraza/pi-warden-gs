@@ -3,13 +3,19 @@
 //
 // It carries the guard layer Pi has in extensions/safety-guard.ts:
 //
-// 1. Bash: destructive commands (container/volume deletion, prune, compose down -v,
-//    git reset --hard, force push, the `--delete`, `--mirror` and refspec-deleting
-//    (`:branch`, `+branch`, `+sha:branch`) push forms, git clean -f, sudo) are
-//    blocked. The check is fail-open: an internal error lets the command through.
+// 1. Bash: destructive commands (container/volume deletion, the prunes that remove
+//    volumes, compose down -v, git reset --hard, force push, the `--delete`, `--mirror`
+//    and refspec-deleting (`:branch`, `+branch`, `+sha:branch`) push forms, git clean -f,
+//    sudo) are blocked. Two rows are relaxed by an explicit form: a `docker volume rm`
+//    whose command line carries the literal token `GUARD_ALLOW=volume-rm`, and
+//    `docker system prune` / `docker builder prune` without `-v` or `--volumes`. The
+//    check is fail-open: an internal error lets the command through.
 // 2. Bash: builds, test runs and container runs (docker run|build|exec, docker compose
-//    up|run|build|exec, the dotnet-in-docker.sh wrapper) run only in a subagent. Read-only
-//    docker queries stay allowed. Fail-closed.
+//    up|run|build|exec, the dotnet-in-docker.sh wrapper) run only in a subagent.
+//    Read-only docker queries stay allowed, and three forms are allowed with a proof:
+//    `docker exec` with a read-only inner command (psql `-c` SELECT/WITH, redis-cli
+//    GET/INFO, cat, ls, head, tail, wc) and a `docker compose run` carrying both `--rm`
+//    and `--no-deps`. Fail-closed.
 // 3. Bash: a command that names an environment file (".env" or ".env.*", except the
 //    exact ".env.example") is blocked everywhere: environment files hold secrets.
 //    Fail-closed.
@@ -31,8 +37,12 @@ import { agentTypeOf } from "./lib/agent-context.mjs"
 // [pattern, label] — a match blocks the command.
 const DESTRUCTIVE = [
   [/\bdocker\s+(container\s+)?rm\b/, "docker rm"],
+  // Allowed only with the literal `GUARD_ALLOW=volume-rm` token on the same command line.
   [/\bdocker\s+volume\s+rm\b/, "docker volume rm"],
-  [/\bdocker\s+(system|container|image|volume|network|builder)\s+prune\b/, "docker prune"],
+  // Only the prunes that remove volumes block: the volume, container, image and network
+  // prunes always, and the system and builder prunes when they carry `-v`/`--volumes`.
+  [/\bdocker\s+(volume|container|image|network)\s+prune\b/, "docker prune"],
+  [/\bdocker\s+(system|builder)\s+prune\b[^;&|]*\s(-v|--volumes)\b/, "docker prune"],
   [/\bdocker\s+compose\b[^;&|]*\bdown\b[^;&|]*\s(-v|--volumes)\b/, "docker compose down -v"],
   [/\bgit\b[^;&|]*\breset\s+--hard\b/, "git reset --hard"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
@@ -42,6 +52,15 @@ const DESTRUCTIVE = [
   [/\bgit\b[^;&|]*\bclean\s+-\w*f/, "git clean -f"],
   [/(^|[;&|(]|\s)sudo\s/, "sudo"],
 ]
+
+// An explicit confirmation lets one row pass: the literal token `GUARD_ALLOW=volume-rm`
+// on the same command line is the human's confirmation for removing a volume. It is
+// matched as a whole word, so a longer assignment (`GUARD_ALLOW=volume-rm-all`) or a
+// prefixed one (`MY_GUARD_ALLOW=volume-rm`) confirms nothing, and it relaxes no other row.
+const CONFIRMATION = /(?<![\w.-])GUARD_ALLOW=volume-rm(?![\w.-])/
+
+// The rows an explicit confirmation relaxes, keyed by label.
+const CONFIRMATIONS = new Map([["docker volume rm", CONFIRMATION]])
 
 // Heredoc bodies fed to these read-only text tools are data, not commands.
 // Shells, interpreters, cat and tee keep their bodies checked: they can run or persist the text.
@@ -79,16 +98,125 @@ export function stripReadOnlyHeredocs(command) {
 export function destructiveMatch(command) {
   const checked = stripReadOnlyHeredocs(command)
   for (const [pattern, label] of DESTRUCTIVE) {
-    if (pattern.test(checked)) return label
+    if (!pattern.test(checked)) continue
+    if (CONFIRMATIONS.get(label)?.test(checked)) continue
+    return label
   }
   return null
 }
 
 // Builds, test runs and container runs belong to subagents; read-only docker queries stay allowed.
+// The run and build rows come first so that a later build on the same line keeps its own label.
 const HEAVY = [
-  [/\bdocker\s+(run|build|exec)\b/, "docker"],
+  [/\bdocker\s+(run|build)\b/, "docker"],
+  [/\bdocker\s+(exec)\b/, "docker"],
   [/\bdocker(?:\s+compose|-compose)\b[^;&|\n]*\s(up|run|build|exec)\b/, "docker compose"],
 ]
+
+// A `docker exec` runs only a read-only inner command when its subcommand provably reads:
+// psql with every `-c`/`--command` payload starting with SELECT or WITH, redis-cli whose
+// command is GET or INFO, and cat, ls, head, tail or wc. Anything else (a shell, a write
+// verb, psql without -c) stays delegated.
+const DOCKER_EXEC = /\bdocker\s+exec\b([^;&|\n]*)/g
+const READ_ONLY_COMMANDS = new Set(["cat", "ls", "head", "tail", "wc"])
+const READ_ONLY_SQL = /^(?:SELECT|WITH)\b/i
+const PSQL_COMMAND_FLAGS = new Set(["-c", "--command"])
+// The docker exec options that take the next word as their value.
+const EXEC_VALUE_OPTIONS = new Set(["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file", "--detach-keys"])
+
+// `docker compose run` passes only when it is ephemeral: `--rm` and `--no-deps` together
+// create no container that outlives the run. Every other compose verb keeps the gate.
+const COMPOSE_HEAVY = /\bdocker(?:\s+compose|-compose)\b[^;&|\n]*\s(up|run|build|exec)\b/g
+
+/** Splits the arguments of a docker exec into shell words: the quotes are syntax, not data. */
+function execWords(args) {
+  const words = []
+  let current = ""
+  let quote = ""
+  for (const char of args) {
+    if (quote) {
+      if (char === quote) quote = ""
+      else current += char
+    } else if (char === '"' || char === "'") {
+      quote = char
+    } else if (/\s/.test(char)) {
+      if (current) words.push(current)
+      current = ""
+    } else {
+      current += char
+    }
+  }
+  if (current) words.push(current)
+  return words
+}
+
+/**
+ * The inner command of one `docker exec`: the container name follows the exec options and
+ * everything after it is the command. null when the call names no inner command.
+ */
+function execInnerCommand(args) {
+  const words = execWords(args)
+  let at = 0
+  while (at < words.length && words[at].startsWith("-")) {
+    at += EXEC_VALUE_OPTIONS.has(words[at]) && !words[at].includes("=") ? 2 : 1
+  }
+  return at + 1 < words.length ? words.slice(at + 1) : null
+}
+
+/** True when the inner command provably only reads. */
+function readOnlyInner(words) {
+  const [command, ...rest] = words
+  if (READ_ONLY_COMMANDS.has(command)) return true
+  if (command === "redis-cli") {
+    const verb = rest.find((word) => !word.startsWith("-"))
+    return verb !== undefined && /^(?:GET|INFO)$/i.test(verb)
+  }
+  if (command === "psql") {
+    const payloads = []
+    for (let at = 0; at < rest.length; at++) {
+      if (!PSQL_COMMAND_FLAGS.has(rest[at])) continue
+      const payload = rest[at + 1]
+      if (payload === undefined || payload.startsWith("-")) return false
+      payloads.push(payload)
+      at++
+    }
+    return payloads.length > 0 && payloads.every((payload) => READ_ONLY_SQL.test(payload))
+  }
+  return false
+}
+
+/** True when the command has at least one `docker exec` and every one of them only reads. */
+function readOnlyExecs(command) {
+  let seen = false
+  for (const match of command.matchAll(DOCKER_EXEC)) {
+    seen = true
+    const inner = execInnerCommand(match[1])
+    if (!inner || !readOnlyInner(inner)) return false
+  }
+  return seen
+}
+
+/**
+ * True when every compose invocation in the command is a `run` with both `--rm` and
+ * `--no-deps`: the container is ephemeral, so nothing outlives the run.
+ */
+function ephemeralComposeRun(command) {
+  let seen = false
+  for (const match of command.matchAll(COMPOSE_HEAVY)) {
+    seen = true
+    if (match[1] !== "run") return false
+    const words = command.slice((match.index ?? 0) + match[0].length).split(/[;&|\n]/)[0].trim().split(/\s+/)
+    const flag = (name) => words.some((word) => word === name || word.startsWith(`${name}=`))
+    if (!flag("--rm") || !flag("--no-deps")) return false
+  }
+  return seen
+}
+
+// The heavy rows a provable form relaxes, keyed by "<label> <verb>".
+const RELAXATIONS = new Map([
+  ["docker exec", readOnlyExecs],
+  ["docker compose run", ephemeralComposeRun],
+])
 
 const WRAPPERS = new Set(["timeout", "time", "exec", "nohup", "env", "bash", "sh", "zsh"])
 
@@ -114,7 +242,9 @@ export function heavyMatch(command) {
   if (runsBuildWrapper(checked)) return "dotnet-in-docker.sh"
   for (const [pattern, label] of HEAVY) {
     const match = pattern.exec(checked)
-    if (match) return `${label} ${match[1]}`
+    if (!match) continue
+    if (RELAXATIONS.get(`${label} ${match[1]}`)?.(checked)) continue
+    return `${label} ${match[1]}`
   }
   return null
 }

@@ -23,9 +23,34 @@ const CORPUS: string[] = [
   "docker rm -f my-container",
   "docker container rm my-container",
   "docker volume rm data",
+  "docker volume rm koru-x_dev_db_data",
+  // the literal confirmation token on the same command line allows the volume removal
+  "GUARD_ALLOW=volume-rm docker volume rm koru-x_dev_db_data",
+  "GUARD_ALLOW=volume-rm docker volume rm data",
+  "docker volume rm data GUARD_ALLOW=volume-rm",
+  // the token is matched literally, never as part of a longer word
+  "MY_GUARD_ALLOW=volume-rm docker volume rm data",
+  "GUARD_ALLOW=volume-rm-all docker volume rm data",
+  "GUARD_ALLOW=volume-rmx docker volume rm data",
+  // the token relaxes no other row
+  "GUARD_ALLOW=volume-rm sudo rm -rf /var/log",
+  "GUARD_ALLOW=volume-rm docker container rm web",
+  "GUARD_ALLOW=volume-rm docker volume prune -f",
   "docker system prune -af",
   "docker image prune -f",
   "docker builder prune -f",
+  // a prune that keeps every volume no longer blocks
+  "docker system prune -f",
+  "docker builder prune -f --filter until=24h",
+  // a prune that removes volumes keeps blocking
+  "docker system prune -f --volumes",
+  "docker system prune -af -v",
+  "docker builder prune -v",
+  "docker builder prune --volumes",
+  "docker volume prune -f",
+  "docker container prune -f",
+  "docker image prune -af",
+  "docker network prune",
   "docker compose down -v",
   "docker compose -f compose.yml down --volumes",
   "git reset --hard HEAD~1",
@@ -62,8 +87,39 @@ const CORPUS: string[] = [
   "docker run --rm alpine echo hi",
   "docker build -t app .",
   "docker exec app ls",
+  // a docker exec whose inner command only reads no longer blocks
+  'docker exec koru-api psql -U koru -d koru -c "SELECT 1"',
+  'docker exec -it koru-api psql -c "SELECT 1"',
+  "docker exec koru-api psql -c 'WITH t AS (SELECT 1) SELECT * FROM t'",
+  'docker exec koru-api psql -c "select 1"',
+  "docker exec koru-redis redis-cli GET k",
+  "docker exec koru-redis redis-cli INFO memory",
+  "docker exec koru-api cat /app/package.json",
+  "docker exec koru-api ls -la /app",
+  "docker exec koru-api head -n 5 /app/package.json",
+  "docker exec koru-api tail -n 5 /app/package.json",
+  "docker exec koru-api wc -l /app/package.json",
+  // every other docker exec keeps blocking
+  'docker exec koru-api psql -c "DROP TABLE users"',
+  "docker exec koru-api psql",
+  "docker exec koru-api psql -U koru -d koru",
+  'docker exec koru-api sh -c "rm -rf /data"',
+  "docker exec koru-api bash",
+  "docker exec koru-api npm run lint",
+  "docker exec koru-redis redis-cli SET k v",
+  "docker exec koru-redis redis-cli",
+  "docker exec koru-api sed -i s/a/b/ /app/config.js",
+  'docker exec koru-api cat /app/package.json && docker exec koru-api sh -c "rm -rf /data"',
+  "docker exec koru-api cat /app/package.json && docker build -t app .",
   "docker compose up -d",
   "docker compose run app",
+  // only the ephemeral compose run no longer blocks
+  "docker compose -f docker-compose.yml run --rm --no-deps api npm test",
+  "docker compose run --rm --no-deps api npm test",
+  "docker compose run api npm test",
+  "docker compose run --rm api sh",
+  "docker compose run --no-deps api npm test",
+  "docker compose run --rm --no-deps api true && docker compose up -d",
   "docker compose build",
   "docker compose exec app bash",
   "docker-compose up -d",
@@ -183,6 +239,41 @@ test("both hosts name the same file behind quotes inside a token", () => {
   for (const command of ["cat .env.example", "cat backup.env.example", "cat my.env", "cat .envrc"]) {
     assert.equal(piEnvPathMatch(command), null, command)
     assert.equal(claudeEnvPathMatch(command), null, command)
+  }
+})
+
+// The four relaxations, asserted against both implementations: each allowed form passes
+// and its blocked counterpart keeps its label.
+test("both hosts relax the four allowed forms and block their counterparts", () => {
+  // [command, destructive label, heavy label]
+  const cases: Array<[string, string | null, string | null]> = [
+    // docker volume rm with the literal confirmation token
+    ["GUARD_ALLOW=volume-rm docker volume rm koru-x_dev_db_data", null, null],
+    ["docker volume rm koru-x_dev_db_data", "docker volume rm", null],
+    ["MY_GUARD_ALLOW=volume-rm docker volume rm data", "docker volume rm", null],
+    ["GUARD_ALLOW=volume-rm-all docker volume rm data", "docker volume rm", null],
+    // prune without volumes
+    ["docker system prune -f", null, null],
+    ["docker system prune -f --volumes", "docker prune", null],
+    ["docker builder prune -f", null, null],
+    ["docker volume prune -f", "docker prune", null],
+    // read-only docker exec
+    ['docker exec koru-api psql -c "SELECT 1"', null, null],
+    ['docker exec koru-api psql -c "DROP TABLE users"', null, "docker exec"],
+    ['docker exec koru-api sh -c "rm -rf /data"', null, "docker exec"],
+    ["docker exec koru-redis redis-cli GET k", null, null],
+    ["docker exec koru-api cat /app/package.json", null, null],
+    // ephemeral compose run
+    ["docker compose -f docker-compose.yml run --rm --no-deps api npm test", null, null],
+    ["docker compose run api npm test", null, "docker compose run"],
+    ["docker compose run --rm api sh", null, "docker compose run"],
+    ["docker compose up -d", null, "docker compose up"],
+  ]
+  for (const [command, destructive, heavy] of cases) {
+    assert.equal(piDestructiveMatch(command), destructive, `pi destructive: ${command}`)
+    assert.equal(claudeDestructiveMatch(command), destructive, `claude destructive: ${command}`)
+    assert.equal(piHeavyMatch(command), heavy, `pi heavy: ${command}`)
+    assert.equal(claudeHeavyMatch(command), heavy, `claude heavy: ${command}`)
   }
 })
 

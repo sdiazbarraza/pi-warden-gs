@@ -183,6 +183,94 @@ test("integration: a dry-run push and a plain push stay allowed", async () => {
   }
 })
 
+// --- relaxation: docker volume rm with an explicit confirmation ------------
+
+// The literal token `GUARD_ALLOW=volume-rm` on the same command line is the human's
+// explicit confirmation; without it the row keeps blocking.
+const VOLUME_RM_CONFIRMED = "GUARD_ALLOW=volume-rm docker volume rm koru-x_dev_db_data"
+const VOLUME_RM_PLAIN = "docker volume rm koru-x_dev_db_data"
+
+test("destructiveMatch relaxes docker volume rm only with the confirmation token", () => {
+  assert.equal(destructiveMatch(VOLUME_RM_CONFIRMED), null)
+  assert.equal(destructiveMatch(VOLUME_RM_PLAIN), "docker volume rm")
+})
+
+test("the confirmation token is matched literally, never as part of a longer word", () => {
+  for (const command of [
+    "GUARD_ALLOW=volume-rm-all docker volume rm data",
+    "GUARD_ALLOW=volume-rmx docker volume rm data",
+    "MY_GUARD_ALLOW=volume-rm docker volume rm data",
+  ]) {
+    assert.equal(destructiveMatch(command), "docker volume rm", command)
+  }
+})
+
+test("the confirmation token relaxes no other row", () => {
+  for (const [label, command] of [
+    ["sudo", "GUARD_ALLOW=volume-rm sudo rm -rf /var/log"],
+    ["docker rm", "GUARD_ALLOW=volume-rm docker container rm web"],
+    ["docker prune", "GUARD_ALLOW=volume-rm docker volume prune -f"],
+    ["git reset --hard", "GUARD_ALLOW=volume-rm git reset --hard"],
+  ] as Array<[string, string]>) {
+    assert.equal(destructiveMatch(command), label, command)
+  }
+})
+
+test("integration: docker volume rm passes only with the confirmation token", async () => {
+  const { fire } = setup()
+  assert.equal((await fire("tool_call", shell("bash", VOLUME_RM_CONFIRMED)))?.block, undefined)
+  const out = await fire("tool_call", shell("bash", VOLUME_RM_PLAIN))
+  assert.equal(out?.block, true)
+  assert.equal(
+    out?.reason,
+    `safety-guard: "docker volume rm" is blocked. If the human explicitly authorized it, ask them to run it themselves.`,
+  )
+})
+
+// --- relaxation: prune without volumes -------------------------------------
+
+// Only the prune forms that remove volumes stay blocked: the others delete build output.
+const PRUNE_ALLOWED = [
+  "docker system prune -f",
+  "docker builder prune -f",
+  "docker system prune -af --filter until=24h",
+]
+
+const PRUNE_BLOCKED: Array<[string, string]> = [
+  ["docker prune", "docker system prune -f --volumes"],
+  ["docker prune", "docker system prune -af -v"],
+  ["docker prune", "docker builder prune -v"],
+  ["docker prune", "docker builder prune --volumes"],
+  ["docker prune", "docker volume prune -f"],
+  ["docker prune", "docker container prune -f"],
+  ["docker prune", "docker image prune -af"],
+  ["docker prune", "docker network prune"],
+]
+
+test("destructiveMatch stops blocking the prunes that keep every volume", () => {
+  for (const command of PRUNE_ALLOWED) assert.equal(destructiveMatch(command), null, command)
+})
+
+test("destructiveMatch keeps blocking the prunes that remove volumes", () => {
+  for (const [label, command] of PRUNE_BLOCKED) assert.equal(destructiveMatch(command), label, command)
+})
+
+test("integration: the volume-free prunes pass and the volume prunes stay blocked", async () => {
+  const { fire } = setup()
+  for (const command of PRUNE_ALLOWED) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+  for (const [label, command] of PRUNE_BLOCKED) {
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true, command)
+    assert.equal(
+      out?.reason,
+      `safety-guard: "${label}" is blocked. If the human explicitly authorized it, ask them to run it themselves.`,
+      command,
+    )
+  }
+})
+
 // The execution-time environment-file rule: a command that names a .env file is blocked
 // in every host, publisher included.
 const ENV_BLOCKED_CASES: Array<[string, string]> = [
@@ -380,4 +468,97 @@ test("integration: subagents may run builds and containers", async () => {
   assert.equal((await fire("tool_call", shell("bash", "bash backend/scripts/dotnet-in-docker.sh test x")))?.block, undefined)
   assert.equal((await fire("tool_call", shell("bash", "docker run --rm alpine true")))?.block, undefined)
   assert.equal((await fire("tool_call", shell("bash", "docker volume rm data")))?.block, true)
+})
+
+// --- relaxation: read-only docker exec -------------------------------------
+
+// A `docker exec` is allowed only when its inner command provably only reads.
+const READ_ONLY_EXECS = [
+  'docker exec koru-api psql -U koru -d koru -c "SELECT 1"',
+  'docker exec -it koru-api psql -c "SELECT 1"',
+  "docker exec koru-api psql -c 'WITH t AS (SELECT 1) SELECT * FROM t'",
+  'docker exec koru-api psql -c "select 1"',
+  "docker exec koru-redis redis-cli GET k",
+  "docker exec koru-redis redis-cli INFO memory",
+  "docker exec koru-api cat /app/package.json",
+  "docker exec koru-api ls -la /app",
+  "docker exec koru-api head -n 5 /app/package.json",
+  "docker exec koru-api tail -n 5 /app/package.json",
+  "docker exec koru-api wc -l /app/package.json",
+]
+
+const BLOCKED_EXECS: Array<[string, string]> = [
+  ["docker exec", 'docker exec koru-api psql -c "DROP TABLE users"'],
+  ["docker exec", "docker exec koru-api psql"],
+  ["docker exec", "docker exec koru-api psql -U koru -d koru"],
+  ["docker exec", 'docker exec koru-api sh -c "rm -rf /data"'],
+  ["docker exec", "docker exec koru-api bash"],
+  ["docker exec", "docker exec koru-api npm run lint"],
+  ["docker exec", "docker exec koru-redis redis-cli SET k v"],
+  ["docker exec", "docker exec koru-redis redis-cli"],
+  ["docker exec", "docker exec koru-api sed -i s/a/b/ /app/config.js"],
+  // One non-read-only exec in the same command line keeps the whole line blocked.
+  ["docker exec", 'docker exec koru-api cat /app/package.json && docker exec koru-api sh -c "rm -rf /data"'],
+  // A build elsewhere on the line keeps its own row.
+  ["docker build", "docker exec koru-api cat /app/package.json && docker build -t app ."],
+]
+
+test("heavyMatch allows a docker exec whose inner command only reads", () => {
+  for (const command of READ_ONLY_EXECS) assert.equal(heavyMatch(command), null, command)
+})
+
+test("heavyMatch keeps blocking every other docker exec", () => {
+  for (const [label, command] of BLOCKED_EXECS) assert.equal(heavyMatch(command), label, command)
+})
+
+test("integration: the orchestrator runs a read-only docker exec itself", async () => {
+  const { fire } = setup()
+  for (const command of READ_ONLY_EXECS) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+})
+
+test("integration: the orchestrator delegates every other docker exec", async () => {
+  const { fire } = setup()
+  for (const [label, command] of BLOCKED_EXECS) {
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true, command)
+    assert.match(out?.reason ?? "", new RegExp(`"${label}" runs only in a subagent`), command)
+  }
+})
+
+// --- relaxation: ephemeral compose run -------------------------------------
+
+// `docker compose run` passes only when it is ephemeral: `--rm` and `--no-deps` together.
+const EPHEMERAL_COMPOSE_RUNS = [
+  "docker compose -f docker-compose.yml run --rm --no-deps api npm test",
+  "docker compose run --rm --no-deps api npm test",
+]
+
+const BLOCKED_COMPOSE: Array<[string, string]> = [
+  ["docker compose run", "docker compose run api npm test"],
+  ["docker compose run", "docker compose run --rm api sh"],
+  ["docker compose run", "docker compose run --no-deps api npm test"],
+  ["docker compose up", "docker compose up -d"],
+  ["docker compose build", "docker compose build"],
+  ["docker compose exec", "docker compose exec api bash"],
+  // An ephemeral run does not open the gate for the rest of the line.
+  ["docker compose run", "docker compose run --rm --no-deps api true && docker compose up -d"],
+]
+
+test("heavyMatch allows only the ephemeral compose run", () => {
+  for (const command of EPHEMERAL_COMPOSE_RUNS) assert.equal(heavyMatch(command), null, command)
+  for (const [label, command] of BLOCKED_COMPOSE) assert.equal(heavyMatch(command), label, command)
+})
+
+test("integration: the orchestrator runs only the ephemeral compose run", async () => {
+  const { fire } = setup()
+  for (const command of EPHEMERAL_COMPOSE_RUNS) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+  for (const [label, command] of BLOCKED_COMPOSE) {
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true, command)
+    assert.match(out?.reason ?? "", new RegExp(`"${label}" runs only in a subagent`), command)
+  }
 })

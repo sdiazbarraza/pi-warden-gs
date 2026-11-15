@@ -91,7 +91,7 @@ function deniedReason(stdout: string): string {
 const DESTRUCTIVE_CASES: Array<[string, string]> = [
   ["docker rm", "docker rm my-container"],
   ["docker volume rm", "docker volume rm data"],
-  ["docker prune", "docker system prune -af"],
+  ["docker prune", "docker image prune -af"],
   ["docker compose down -v", "docker compose down -v"],
   ["git reset --hard", "git reset --hard HEAD~1"],
   ["git push --force", "git push --force origin main"],
@@ -210,6 +210,83 @@ test("allows a dry-run push and a plain push", () => {
     const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.trim(), "", command)
+  }
+})
+
+// --- relaxation: docker volume rm with an explicit confirmation ------------
+
+// The literal token `GUARD_ALLOW=volume-rm` on the same command line is the human's
+// explicit confirmation; without it the row keeps blocking.
+test("allows docker volume rm with the confirmation token only", () => {
+  const confirmed = runHook(
+    "safety-guard.mjs",
+    payload({ tool_input: { command: "GUARD_ALLOW=volume-rm docker volume rm koru-x_dev_db_data" } }),
+  )
+  assert.equal(confirmed.status, 0, confirmed.stderr)
+  assert.equal(confirmed.stdout.trim(), "")
+
+  const plain = runHook(
+    "safety-guard.mjs",
+    payload({ tool_input: { command: "docker volume rm koru-x_dev_db_data" } }),
+  )
+  assert.equal(plain.status, 0, plain.stderr)
+  assert.equal(deniedReason(plain.stdout), DESTRUCTIVE_BLOCKED("docker volume rm"))
+})
+
+test("the confirmation token is matched literally, never as part of a longer word", () => {
+  for (const command of [
+    "GUARD_ALLOW=volume-rm-all docker volume rm data",
+    "GUARD_ALLOW=volume-rmx docker volume rm data",
+    "MY_GUARD_ALLOW=volume-rm docker volume rm data",
+  ]) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("docker volume rm"), command)
+  }
+})
+
+test("the confirmation token relaxes no other row", () => {
+  for (const [label, command] of [
+    ["sudo", "GUARD_ALLOW=volume-rm sudo rm -rf /var/log"],
+    ["docker rm", "GUARD_ALLOW=volume-rm docker container rm web"],
+    ["docker prune", "GUARD_ALLOW=volume-rm docker volume prune -f"],
+    ["git reset --hard", "GUARD_ALLOW=volume-rm git reset --hard"],
+  ] as Array<[string, string]>) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED(label), command)
+  }
+})
+
+// --- relaxation: prune without volumes -------------------------------------
+
+// Only the prune forms that remove volumes stay blocked: the others delete build output.
+test("allows the prunes that keep every volume", () => {
+  for (const command of [
+    "docker system prune -f",
+    "docker builder prune -f",
+    "docker system prune -af --filter until=24h",
+  ]) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+})
+
+test("still blocks the prunes that remove volumes", () => {
+  for (const command of [
+    "docker system prune -f --volumes",
+    "docker system prune -af -v",
+    "docker builder prune -v",
+    "docker builder prune --volumes",
+    "docker volume prune -f",
+    "docker container prune -f",
+    "docker image prune -af",
+    "docker network prune",
+  ]) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("docker prune"), command)
   }
 })
 
@@ -364,6 +441,80 @@ test("blocks the build wrapper in the main session", () => {
   )
   assert.equal(result.status, 0, result.stderr)
   assert.equal(deniedReason(result.stdout), HEAVY_BLOCKED("dotnet-in-docker.sh"))
+})
+
+// --- relaxation: read-only docker exec -------------------------------------
+
+// A `docker exec` is allowed only when its inner command provably only reads.
+const READ_ONLY_EXECS = [
+  'docker exec koru-api psql -U koru -d koru -c "SELECT 1"',
+  'docker exec -it koru-api psql -c "SELECT 1"',
+  "docker exec koru-api psql -c 'WITH t AS (SELECT 1) SELECT * FROM t'",
+  'docker exec koru-api psql -c "select 1"',
+  "docker exec koru-redis redis-cli GET k",
+  "docker exec koru-redis redis-cli INFO memory",
+  "docker exec koru-api cat /app/package.json",
+  "docker exec koru-api ls -la /app",
+  "docker exec koru-api head -n 5 /app/package.json",
+  "docker exec koru-api tail -n 5 /app/package.json",
+  "docker exec koru-api wc -l /app/package.json",
+]
+
+const BLOCKED_EXECS: Array<[string, string]> = [
+  ["docker exec", 'docker exec koru-api psql -c "DROP TABLE users"'],
+  ["docker exec", "docker exec koru-api psql"],
+  ["docker exec", "docker exec koru-api psql -U koru -d koru"],
+  ["docker exec", 'docker exec koru-api sh -c "rm -rf /data"'],
+  ["docker exec", "docker exec koru-api bash"],
+  ["docker exec", "docker exec koru-api npm run lint"],
+  ["docker exec", "docker exec koru-redis redis-cli SET k v"],
+  ["docker exec", "docker exec koru-redis redis-cli"],
+  ["docker exec", "docker exec koru-api sed -i s/a/b/ /app/config.js"],
+  ["docker exec", 'docker exec koru-api cat /app/package.json && docker exec koru-api sh -c "rm -rf /data"'],
+  ["docker build", "docker exec koru-api cat /app/package.json && docker build -t app ."],
+]
+
+test("allows a docker exec whose inner command only reads", () => {
+  for (const command of READ_ONLY_EXECS) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+})
+
+test("blocks every other docker exec", () => {
+  for (const [label, command] of BLOCKED_EXECS) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), HEAVY_BLOCKED(label), command)
+  }
+})
+
+// --- relaxation: ephemeral compose run -------------------------------------
+
+// `docker compose run` passes only when it is ephemeral: `--rm` and `--no-deps` together.
+test("allows only the ephemeral compose run", () => {
+  for (const command of [
+    "docker compose -f docker-compose.yml run --rm --no-deps api npm test",
+    "docker compose run --rm --no-deps api npm test",
+  ]) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+  for (const [label, command] of [
+    ["docker compose run", "docker compose run api npm test"],
+    ["docker compose run", "docker compose run --rm api sh"],
+    ["docker compose run", "docker compose run --no-deps api npm test"],
+    ["docker compose up", "docker compose up -d"],
+    ["docker compose build", "docker compose build"],
+    ["docker compose exec", "docker compose exec api bash"],
+    ["docker compose run", "docker compose run --rm --no-deps api true && docker compose up -d"],
+  ] as Array<[string, string]>) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), HEAVY_BLOCKED(label), command)
+  }
 })
 
 test("an unrelated tool produces no output", () => {
