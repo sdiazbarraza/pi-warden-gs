@@ -151,8 +151,8 @@ test("still blocks force push and docker volume rm in the main session", () => {
 })
 
 // A refspec destroys remote refs without a flag: an empty source side deletes the branch
-// (`git push origin :branch`) and a force prefix overwrites it (`git push origin +sha:branch`),
-// so both hit the same row as `--delete`.
+// (`git push origin :branch`) and a force prefix overwrites it (`git push origin +branch`,
+// `git push origin +sha:branch`), so both hit the same row as `--delete`.
 const REFSPEC_DELETING_PUSHES = [
   "git push origin :issue/5-a",
   "git push origin :refs/heads/issue/5-a",
@@ -181,6 +181,32 @@ test("blocks a push whose refspec deletes or forces a remote ref", () => {
 
 test("allows the normal branch pushes", () => {
   for (const command of NORMAL_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+})
+
+// A plus prefix forces the update even without a colon: `git push origin +main` rewrites
+// the remote branch exactly like `git push origin +sha:main`, so the same row blocks it.
+const FORCE_PREFIX_PUSHES = [
+  "git push origin +main",
+  "git push origin +HEAD",
+  "git push origin +sha:main",
+]
+
+test("blocks a push that force-prefixes the ref", () => {
+  for (const command of FORCE_PREFIX_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("git push :refspec"), command)
+  }
+})
+
+// A dry run changes nothing on the remote, and a plain push carries no force prefix:
+// both name a non-empty source side and stay allowed.
+test("allows a dry-run push and a plain push", () => {
+  for (const command of ["git push --dry-run origin main", "git push origin main"]) {
     const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.trim(), "", command)
