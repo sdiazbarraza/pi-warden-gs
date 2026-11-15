@@ -18,8 +18,6 @@ const DESTRUCTIVE_BLOCKED = (label: string) =>
   `safety-guard: "${label}" is blocked. If the human explicitly authorized it, ask them to run it themselves.`
 const HEAVY_BLOCKED = (label: string) =>
   `safety-guard: "${label}" runs only in a subagent. Delegate it to gentle-ai-runner (commands only) or gentle-ai-worker-infra (when it also edits files). If they are unavailable, stop and tell the human instead of running it here.`
-const DELIVERY_BLOCKED = (label: string) =>
-  `safety-guard: "${label}" runs only inside gentle-ai-publisher. Delegate the exact git/gh commands to gentle-ai-publisher (mode "task") with the human's authorization.`
 const ENV_BLOCKED = (label: string) =>
   `safety-guard: "${label}" is blocked. Environment files hold secrets and must not be read by an agent. If the human explicitly authorized it, ask them to run it themselves.`
 
@@ -34,7 +32,6 @@ function stateDir(): string {
 function transcripts(): {
   dir: string
   main: string
-  publisher: string
   runner: string
 } {
   const dir = mkdtempSync(join(tmpdir(), "claude-warden-transcripts-"))
@@ -42,13 +39,10 @@ function transcripts(): {
   writeFileSync(main, "")
   const subagents = join(dir, "subagents")
   mkdirSync(subagents, { recursive: true })
-  const publisher = join(subagents, "agent-pub.jsonl")
-  writeFileSync(publisher, "")
-  writeFileSync(join(subagents, "agent-pub.meta.json"), JSON.stringify({ agentType: "gentle-ai-publisher" }))
   const runner = join(subagents, "agent-run.jsonl")
   writeFileSync(runner, "")
   writeFileSync(join(subagents, "agent-run.meta.json"), JSON.stringify({ agentType: "gentle-ai-runner" }))
-  return { dir, main, publisher, runner }
+  return { dir, main, runner }
 }
 
 type Payload = Record<string, unknown>
@@ -101,6 +95,8 @@ const DESTRUCTIVE_CASES: Array<[string, string]> = [
   ["docker compose down -v", "docker compose down -v"],
   ["git reset --hard", "git reset --hard HEAD~1"],
   ["git push --force", "git push --force origin main"],
+  ["git push --delete", "git push origin --delete issue/5-a"],
+  ["git push --mirror", "git push --mirror git@github.com:org/repo.git"],
   ["git clean -f", "git clean -fd"],
   ["sudo", "sudo rm -rf /var/log"],
 ]
@@ -128,37 +124,30 @@ test("a heredoc consumed by a shell is still checked", () => {
   assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("sudo"))
 })
 
-// --- delivery gate (S2) ---------------------------------------------------
+// --- delivery is no longer gated ------------------------------------------
 
-test("blocks git push in the main session", () => {
-  const result = runHook("safety-guard.mjs", payload({ tool_input: { command: "git push origin main" } }))
-  assert.equal(result.status, 0, result.stderr)
-  assert.equal(deniedReason(result.stdout), DELIVERY_BLOCKED("git push"))
+// Any session runs delivery itself; only the destructive table blocks it.
+test("allows a non-force push and the PR commands in the main session", () => {
+  for (const command of [
+    "git push origin issue/5-a",
+    "gh pr create --title x",
+    "gh pr merge 59 --merge",
+    "gh pr edit 60 --body-file b.md",
+  ]) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
 })
 
-test("allows git push inside the publisher subagent", () => {
-  const t = transcripts()
-  const result = runHook(
-    "safety-guard.mjs",
-    payload({ transcript_path: t.publisher, tool_input: { command: "git push origin main" } }),
-  )
-  assert.equal(result.status, 0, result.stderr)
-  assert.equal(result.stdout.trim(), "")
-})
+test("still blocks force push and docker volume rm in the main session", () => {
+  const forced = runHook("safety-guard.mjs", payload({ tool_input: { command: "git push --force origin main" } }))
+  assert.equal(forced.status, 0, forced.stderr)
+  assert.equal(deniedReason(forced.stdout), DESTRUCTIVE_BLOCKED("git push --force"))
 
-test("blocks gh pr create in the main session", () => {
-  const result = runHook(
-    "safety-guard.mjs",
-    payload({ tool_input: { command: "gh pr create --title x" } }),
-  )
-  assert.equal(result.status, 0, result.stderr)
-  assert.equal(deniedReason(result.stdout), DELIVERY_BLOCKED("gh pr create"))
-})
-
-test("blocks gh pr merge in the main session", () => {
-  const result = runHook("safety-guard.mjs", payload({ tool_input: { command: "gh -R a/b pr merge" } }))
-  assert.equal(result.status, 0, result.stderr)
-  assert.equal(deniedReason(result.stdout), DELIVERY_BLOCKED("gh pr merge"))
+  const volume = runHook("safety-guard.mjs", payload({ tool_input: { command: "docker volume rm data" } }))
+  assert.equal(volume.status, 0, volume.stderr)
+  assert.equal(deniedReason(volume.stdout), DESTRUCTIVE_BLOCKED("docker volume rm"))
 })
 
 // --- environment-file gate ------------------------------------------------
@@ -268,11 +257,11 @@ test("the unchanged environment file commands keep their labels behind interior 
   }
 })
 
-test("blocks an environment file read inside the publisher subagent", () => {
+test("blocks an environment file read inside a subagent session", () => {
   const t = transcripts()
   const result = runHook(
     "safety-guard.mjs",
-    payload({ transcript_path: t.publisher, tool_input: { command: "cat .env" } }),
+    payload({ transcript_path: t.runner, tool_input: { command: "cat .env" } }),
   )
   assert.equal(result.status, 0, result.stderr)
   assert.equal(deniedReason(result.stdout), ENV_BLOCKED(".env"))

@@ -8,14 +8,12 @@ import assert from "node:assert/strict"
 import {
   destructiveMatch as piDestructiveMatch,
   heavyMatch as piHeavyMatch,
-  deliveryMatch as piDeliveryMatch,
   envPathMatch as piEnvPathMatch,
 } from "../extensions/safety-guard.ts"
 
 import {
   destructiveMatch as claudeDestructiveMatch,
   heavyMatch as claudeHeavyMatch,
-  deliveryMatch as claudeDeliveryMatch,
   envPathMatch as claudeEnvPathMatch,
 } from "../claude/hooks/safety-guard.mjs"
 
@@ -35,25 +33,17 @@ const CORPUS: string[] = [
   "git push --force origin main",
   "git push --force-with-lease origin main",
   "git push -f origin main",
+  "git -C /tmp push --force",
+  "git push origin --delete issue/5-a",
+  "git push --mirror git@github.com:org/repo.git",
+  "git -C /tmp push --delete issue/5-a",
+  "git -C /tmp push --mirror",
   "git clean -f",
   "git clean -fd",
   "sudo rm -rf /var/log",
   "sudo",
   "ls -la",
   "echo hello",
-  // delivery
-  "git push origin main",
-  "git -C /tmp push --force",
-  "git -C /tmp push",
-  "git push",
-  "gh pr create --title x",
-  "gh -R a/b pr merge",
-  "gh pr edit 42",
-  "gh pr list",
-  "gh repo view",
-  // wrappers around delivery
-  "timeout 30 git push origin main",
-  "env FOO=1 git push origin main",
   // heavy
   "docker run --rm alpine echo hi",
   "docker build -t app .",
@@ -136,10 +126,6 @@ test("heavy commands match identically in both implementations", () => {
   compare("heavyMatch", piHeavyMatch, claudeHeavyMatch)
 })
 
-test("delivery commands match identically in both implementations", () => {
-  compare("deliveryMatch", piDeliveryMatch, claudeDeliveryMatch)
-})
-
 test("environment file commands match identically in both implementations", () => {
   compare("envPathMatch", piEnvPathMatch, claudeEnvPathMatch)
 })
@@ -195,6 +181,8 @@ test("the corpus keeps covering every destructive label", () => {
     "docker compose down -v",
     "git reset --hard",
     "git push --force",
+    "git push --delete",
+    "git push --mirror",
     "git clean -f",
     "sudo",
   ]) {

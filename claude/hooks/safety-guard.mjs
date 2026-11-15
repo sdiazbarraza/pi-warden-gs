@@ -4,16 +4,19 @@
 // It carries the guard layer Pi has in extensions/safety-guard.ts:
 //
 // 1. Bash: destructive commands (container/volume deletion, prune, compose down -v,
-//    git reset --hard, force push, git clean -f, sudo) are blocked. The check is fail-open:
+//    git reset --hard, force push, the `--delete` and `--mirror` push forms,
+//    git clean -f, sudo) are blocked. The check is fail-open:
 //    an internal error lets the command through.
 // 2. Bash: builds, test runs and container runs (docker run|build|exec, docker compose
 //    up|run|build|exec, the dotnet-in-docker.sh wrapper) run only in a subagent. Read-only
 //    docker queries stay allowed. Fail-closed.
-// 3. Bash: delivery commands (git push, gh pr create|merge|edit) run only inside
-//    gentle-ai-publisher. Everywhere else they are blocked. Fail-closed.
-// 4. Bash: a command that names an environment file (".env" or ".env.*", except the
-//    exact ".env.example") is blocked everywhere, publisher included: environment
-//    files hold secrets. Fail-closed.
+// 3. Bash: a command that names an environment file (".env" or ".env.*", except the
+//    exact ".env.example") is blocked everywhere: environment files hold secrets.
+//    Fail-closed.
+//
+// Delivery is not gated: a non-force `git push` and `gh pr create|merge|edit` are allowed
+// in any session. The destructive table above still blocks the command forms it names:
+// force, `--delete` and `--mirror` pushes stay blocked.
 //
 // The matching logic is a port of the Pi extension, not a rewrite: the labels and the
 // patterns are identical, and tests/claude-differential.test.ts runs the same corpus through
@@ -24,8 +27,6 @@ import { pathToFileURL } from "node:url"
 
 import { agentTypeOf } from "./lib/agent-context.mjs"
 
-const PUBLISHER = "gentle-ai-publisher"
-
 // [pattern, label] — a match blocks the command.
 const DESTRUCTIVE = [
   [/\bdocker\s+(container\s+)?rm\b/, "docker rm"],
@@ -34,6 +35,8 @@ const DESTRUCTIVE = [
   [/\bdocker\s+compose\b[^;&|]*\bdown\b[^;&|]*\s(-v|--volumes)\b/, "docker compose down -v"],
   [/\bgit\b[^;&|]*\breset\s+--hard\b/, "git reset --hard"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--delete\b/, "git push --delete"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--mirror\b/, "git push --mirror"],
   [/\bgit\b[^;&|]*\bclean\s+-\w*f/, "git clean -f"],
   [/(^|[;&|(]|\s)sudo\s/, "sudo"],
 ]
@@ -79,14 +82,6 @@ export function destructiveMatch(command) {
   return null
 }
 
-// Git and gh global options may sit between the binary and the subcommand.
-const GIT_GLOBALS = String.raw`(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*`
-const GH_GLOBALS = String.raw`(?:\s+(?:-R\s+\S+|--repo(?:=|\s+)\S+))*`
-const DELIVERY = [
-  [new RegExp(String.raw`\bgit${GIT_GLOBALS}\s+push\b`), "git push"],
-  [new RegExp(String.raw`\bgh${GH_GLOBALS}\s+pr\s+(create|merge|edit)\b`), "gh pr"],
-]
-
 // Builds, test runs and container runs belong to subagents; read-only docker queries stay allowed.
 const HEAVY = [
   [/\bdocker\s+(run|build|exec)\b/, "docker"],
@@ -118,16 +113,6 @@ export function heavyMatch(command) {
   for (const [pattern, label] of HEAVY) {
     const match = pattern.exec(checked)
     if (match) return `${label} ${match[1]}`
-  }
-  return null
-}
-
-/** The label of the first delivery pattern the command hits, or null. */
-export function deliveryMatch(command) {
-  const checked = stripReadOnlyHeredocs(command)
-  for (const [pattern, label] of DELIVERY) {
-    const match = pattern.exec(checked)
-    if (match) return match[1] ? `${label} ${match[1]}` : label
   }
   return null
 }
@@ -187,8 +172,6 @@ export const destructiveBlocked = (label) =>
   `safety-guard: "${label}" is blocked. If the human explicitly authorized it, ask them to run it themselves.`
 export const heavyBlocked = (label) =>
   `safety-guard: "${label}" runs only in a subagent. Delegate it to gentle-ai-runner (commands only) or gentle-ai-worker-infra (when it also edits files). If they are unavailable, stop and tell the human instead of running it here.`
-export const deliveryBlocked = (label) =>
-  `safety-guard: "${label}" runs only inside gentle-ai-publisher. Delegate the exact git/gh commands to gentle-ai-publisher (mode "task") with the human's authorization.`
 export const envBlocked = (label) =>
   `safety-guard: "${label}" is blocked. Environment files hold secrets and must not be read by an agent. If the human explicitly authorized it, ask them to run it themselves.`
 
@@ -254,7 +237,7 @@ function handleBash(payload) {
     }
   }
 
-  // Environment files hold secrets: blocked everywhere, publisher included.
+  // Environment files hold secrets: blocked everywhere.
   try {
     const label = envPathMatch(command)
     if (label) {
@@ -264,18 +247,6 @@ function handleBash(payload) {
   } catch (err) {
     deny(`safety-guard: internal error (${errMessage(err)}); command check blocked (fail-closed).`)
     return
-  }
-
-  if (agentType === PUBLISHER) return
-
-  try {
-    const label = deliveryMatch(command)
-    if (label) {
-      deny(deliveryBlocked(label))
-      return
-    }
-  } catch (err) {
-    deny(`safety-guard: internal error (${errMessage(err)}); delivery check blocked (fail-closed).`)
   }
 }
 

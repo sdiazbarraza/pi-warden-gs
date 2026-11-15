@@ -1,22 +1,22 @@
 // Safety guard — tool_call checks for pi sessions and their subagents.
 //
 // 1. bash: blocks destructive commands (container/volume deletion, prune,
-//    compose down -v, git reset --hard, force push, git clean -f, sudo).
+//    compose down -v, git reset --hard, force push, the `--delete` and
+//    `--mirror` push forms, git clean -f, sudo).
 //    Matches anywhere in the command line, so chains and `git -C <path>` forms
 //    are caught. This check stays fail-open: an internal error passes the call.
-// 2. bash / bash_background / monitor: delivery commands (git push,
-//    gh pr create|merge|edit) run only inside gentle-ai-publisher, recognized as
-//    a gentle-pi child (GENTLE_PI_AGENTS_CHILD=1) whose appended system prompt
-//    carries PUBLISHER_MARKER. Everywhere else they are blocked (fail-closed).
-// 3. bash / bash_background / monitor: a command that names an environment file
-//    (".env" or ".env.*", except the exact ".env.example") is blocked everywhere,
-//    publisher included: environment files hold secrets.
-// 4. bash / bash_background / monitor: builds, test runs and container runs
+// 2. bash / bash_background / monitor: a command that names an environment file
+//    (".env" or ".env.*", except the exact ".env.example") is blocked everywhere:
+//    environment files hold secrets (fail-closed).
+// 3. bash / bash_background / monitor: builds, test runs and container runs
 //    (dotnet-in-docker.sh, docker run|build|exec, docker compose up|run|build|exec)
 //    run only in a gentle-pi child (GENTLE_PI_AGENTS_CHILD=1); the orchestrator must
 //    delegate them. Read-only docker queries stay allowed (fail-closed).
+//
+// Delivery is not gated: a non-force `git push` and `gh pr create|merge|edit` are
+// allowed in any session. The destructive table above still blocks the command forms
+// it names: force, `--delete` and `--mirror` pushes stay blocked.
 
-import { existsSync, readFileSync } from "node:fs"
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 
 // [pattern, label] — a match blocks the command.
@@ -27,6 +27,8 @@ const DESTRUCTIVE: Array<[RegExp, string]> = [
   [/\bdocker\s+compose\b[^;&|]*\bdown\b[^;&|]*\s(-v|--volumes)\b/, "docker compose down -v"],
   [/\bgit\b[^;&|]*\breset\s+--hard\b/, "git reset --hard"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--delete\b/, "git push --delete"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--mirror\b/, "git push --mirror"],
   [/\bgit\b[^;&|]*\bclean\s+-\w*f/, "git clean -f"],
   [/(^|[;&|(]|\s)sudo\s/, "sudo"],
 ]
@@ -74,16 +76,6 @@ export function destructiveMatch(command: string): string | null {
 // Shell tools whose command input is checked (gentle-pi SHELL_COMMAND_TOOLS).
 const SHELL_TOOLS = new Set(["bash", "bash_background", "monitor"])
 
-// Git and gh global options may sit between the binary and the subcommand.
-const GIT_GLOBALS = String.raw`(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*`
-const GH_GLOBALS = String.raw`(?:\s+(?:-R\s+\S+|--repo(?:=|\s+)\S+))*`
-const DELIVERY: Array<[RegExp, string]> = [
-  [new RegExp(String.raw`\bgit${GIT_GLOBALS}\s+push\b`), "git push"],
-  [new RegExp(String.raw`\bgh${GH_GLOBALS}\s+pr\s+(create|merge|edit)\b`), "gh pr"],
-]
-
-export const PUBLISHER_MARKER = "<!-- pi-warden-gs:agent=gentle-ai-publisher -->"
-
 // Builds, test runs and container runs belong to subagents; read-only docker queries stay allowed.
 const HEAVY: Array<[RegExp, string]> = [
   [/\bdocker\s+(run|build|exec)\b/, "docker"],
@@ -115,15 +107,6 @@ export function heavyMatch(command: string): string | null {
 
 const HEAVY_BLOCKED = (label: string) =>
   `safety-guard: "${label}" runs only in a subagent. Delegate it to gentle-ai-runner (commands only) or gentle-ai-worker-infra (when it also edits files). If they are unavailable, stop and tell the human instead of running it here.`
-
-export function deliveryMatch(command: string): string | null {
-  const checked = stripReadOnlyHeredocs(command)
-  for (const [pattern, label] of DELIVERY) {
-    const m = pattern.exec(checked)
-    if (m) return m[1] ? `${label} ${m[1]}` : label
-  }
-  return null
-}
 
 // The basename of a token: the last component after the "/" and ":" separators.
 function baseName(token: string): string {
@@ -171,26 +154,6 @@ export function envPathMatch(command: string): string | null {
   return null
 }
 
-// True only in a gentle-pi child whose appended system prompt (inline or a file path) has the publisher marker.
-export function isPublisherProcess(env: Record<string, string | undefined>, argv: string[]): boolean {
-  if (env.GENTLE_PI_AGENTS_CHILD !== "1") return false
-  for (let i = 0; i < argv.length - 1; i++) {
-    if (argv[i] !== "--append-system-prompt") continue
-    const value = argv[i + 1]
-    let prompt = value
-    try {
-      if (!value.includes("\n") && existsSync(value)) prompt = readFileSync(value, "utf8")
-    } catch {
-      continue
-    }
-    if (prompt.includes(PUBLISHER_MARKER)) return true
-  }
-  return false
-}
-
-const DELIVERY_BLOCKED = (label: string) =>
-  `safety-guard: "${label}" runs only inside gentle-ai-publisher. Delegate the exact git/gh commands to gentle-ai-publisher (mode "task") with the human's authorization.`
-
 const ENV_BLOCKED = (label: string) =>
   `safety-guard: "${label}" is blocked. Environment files hold secrets and must not be read by an agent. If the human explicitly authorized it, ask them to run it themselves.`
 
@@ -204,7 +167,6 @@ function errMessage(err: unknown): string {
 
 export default function (
   pi: ExtensionAPI,
-  publisher = isPublisherProcess(process.env, process.argv),
   child = process.env.GENTLE_PI_AGENTS_CHILD === "1",
 ) {
   pi.on("tool_call", async (event) => {
@@ -229,19 +191,12 @@ export default function (
         return { block: true, reason: `safety-guard: internal error (${errMessage(err)}); command check blocked (fail-closed).` }
       }
     }
-    // Environment files hold secrets: blocked everywhere, publisher included.
+    // Environment files hold secrets: blocked everywhere.
     try {
       const label = envPathMatch(command)
       if (label) return { block: true, reason: ENV_BLOCKED(label) }
     } catch (err) {
       return { block: true, reason: `safety-guard: internal error (${errMessage(err)}); command check blocked (fail-closed).` }
-    }
-    if (publisher) return
-    try {
-      const label = deliveryMatch(command)
-      if (label) return { block: true, reason: DELIVERY_BLOCKED(label) }
-    } catch (err) {
-      return { block: true, reason: `safety-guard: internal error (${errMessage(err)}); delivery check blocked (fail-closed).` }
     }
   })
 }

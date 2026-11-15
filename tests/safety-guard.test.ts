@@ -1,16 +1,12 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
-import { spawnSync } from "node:child_process"
+import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import guard, {
-  PUBLISHER_MARKER,
-  deliveryMatch,
   destructiveMatch,
   envPathMatch,
   heavyMatch,
-  isPublisherProcess,
 } from "../extensions/safety-guard.ts"
 
 
@@ -20,7 +16,7 @@ test("destructiveMatch", () => {
 })
 
 type Handler = (event: any, ctx: any) => any
-function setup(publisher = false, child = publisher) {
+function setup(child = false) {
   const handlers = new Map<string, Handler[]>()
   const entries: Array<{ type: "custom"; customType: string; data: any }> = []
   const pi = {
@@ -33,7 +29,7 @@ function setup(publisher = false, child = publisher) {
   }
   const cwd = mkdtempSync(join(tmpdir(), "pi-warden-gs-"))
   const ctx = { cwd, sessionManager: { getBranch: () => entries } }
-  guard(pi as any, publisher, child)
+  guard(pi as any, child)
   const fire = async (name: string, event: any) => {
     let out: any
     for (const h of handlers.get(name) ?? []) out = (await h(event, ctx)) ?? out
@@ -69,58 +65,52 @@ test("destructiveMatch still checks commands after a read-only heredoc", () => {
   assert.equal(destructiveMatch("wc -c <<'B'\nunterminated docker rm web"), "docker rm")
 })
 
-test("deliveryMatch finds push and PR mutations", () => {
-  assert.equal(deliveryMatch("git push -u origin issue/5-a issue/5-b"), "git push")
-  assert.equal(deliveryMatch("cd /w && git -C /w push origin main"), "git push")
-  assert.equal(deliveryMatch("gh pr create --repo o/r --base master --head x --title t --body-file b.md"), "gh pr create")
-  assert.equal(deliveryMatch("gh pr merge 59 --merge"), "gh pr merge")
-  assert.equal(deliveryMatch("gh -R o/r pr edit 60 --body-file b.md"), "gh pr edit")
-})
-
-test("deliveryMatch ignores reads and other git or gh commands", () => {
-  assert.equal(deliveryMatch("git status --short"), null)
-  assert.equal(deliveryMatch("git log --grep push"), null)
-  assert.equal(deliveryMatch("git fetch origin"), null)
-  assert.equal(deliveryMatch("gh pr list --state open"), null)
-  assert.equal(deliveryMatch("gh pr view 59"), null)
-  assert.equal(deliveryMatch("wc -c <<'B'\nthen git push origin main\nB"), null)
-})
-
-test("isPublisherProcess requires a child process with the publisher marker", () => {
-  const child = { GENTLE_PI_AGENTS_CHILD: "1" }
-  const inline = ["node", "pi", "--append-system-prompt", `intro\n${PUBLISHER_MARKER}\nrules`]
-  assert.equal(isPublisherProcess(child, inline), true)
-  assert.equal(isPublisherProcess({}, inline), false)
-  assert.equal(isPublisherProcess(child, ["node", "pi", "--append-system-prompt", "You are a worker."]), false)
-  assert.equal(isPublisherProcess(child, ["node", "pi"]), false)
-  const dir = mkdtempSync(join(tmpdir(), "pi-warden-gs-publisher-"))
-  const file = join(dir, "instructions.md")
-  writeFileSync(file, `---\nname: x\n---\n${PUBLISHER_MARKER}\n`)
-  assert.equal(isPublisherProcess(child, ["node", "pi", "--append-system-prompt", file]), true)
-})
-
-test("publisher definition carries the marker", () => {
-  const definition = readFileSync(new URL("../pi/agents/gentle-ai-publisher.md", import.meta.url), "utf8")
-  assert.ok(definition.includes(PUBLISHER_MARKER))
-})
-
 const shell = (tool: string, command: string) => ({ type: "tool_call", toolName: tool, toolCallId: "s", input: { command } })
 
-test("integration: delivery commands are blocked outside the publisher", async () => {
+// Delivery is not gated: any session runs a non-force push and the PR commands itself.
+test("integration: a session may run a non-force push and the PR commands", async () => {
   const { fire } = setup()
-  const pushed = await fire("tool_call", shell("bash", "git push -u origin issue/5-a"))
-  assert.equal(pushed?.block, true)
-  assert.match(pushed?.reason ?? "", /gentle-ai-publisher/)
-  assert.equal((await fire("tool_call", shell("bash_background", "gh pr create --base master --head x")))?.block, true)
-  assert.equal((await fire("tool_call", shell("bash", "git status --short")))?.block, undefined)
+  for (const command of [
+    "git push origin issue/5-a",
+    "git push -u origin issue/5-a issue/5-b",
+    "gh pr create --base master --head issue/5-a --title t",
+    "gh pr merge 59 --merge",
+    "gh pr edit 60 --body-file b.md",
+  ]) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+  assert.equal((await fire("tool_call", shell("bash_background", "gh pr create --base master --head x")))?.block, undefined)
 })
 
-test("integration: the publisher may push but never force-push", async () => {
-  const { fire } = setup(true)
-  assert.equal((await fire("tool_call", shell("bash", "git push -u origin issue/5-a")))?.block, undefined)
-  assert.equal((await fire("tool_call", shell("bash", "gh pr merge 59 --merge")))?.block, undefined)
-  assert.equal((await fire("tool_call", shell("bash", "git push --force origin main")))?.block, true)
+// The destructive table is untouched: the force form and volume removal still block.
+test("integration: force push and docker volume rm stay blocked", async () => {
+  const { fire } = setup()
+  const forced = await fire("tool_call", shell("bash", "git push --force origin main"))
+  assert.equal(forced?.block, true)
+  assert.match(forced?.reason ?? "", /git push --force/)
+  const removed = await fire("tool_call", shell("bash", "docker volume rm data"))
+  assert.equal(removed?.block, true)
+  assert.match(removed?.reason ?? "", /docker volume rm/)
 })
+
+// The ref-destroying push forms have their own rows in the destructive table: they
+// delete or overwrite remote refs, so they stay blocked even though delivery is open.
+const REF_DESTROYING_PUSHES: Array<[string, string]> = [
+  ["git push --delete", "git push origin --delete issue/5-a"],
+  ["git push --mirror", "git push --mirror git@github.com:org/repo.git"],
+]
+
+for (const [label, command] of REF_DESTROYING_PUSHES) {
+  test(`integration: the ref-destroying push form "${label}" is blocked`, async () => {
+    const { fire } = setup()
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true)
+    assert.equal(
+      out?.reason,
+      `safety-guard: "${label}" is blocked. If the human explicitly authorized it, ask them to run it themselves.`,
+    )
+  })
+}
 
 // The execution-time environment-file rule: a command that names a .env file is blocked
 // in every host, publisher included.
@@ -269,10 +259,10 @@ test("integration: the example environment file stays readable", async () => {
   }
 })
 
-test("integration: the publisher may deliver but cannot read an environment file", async () => {
-  const { fire } = setup(true)
-  assert.equal((await fire("tool_call", shell("bash", "git push -u origin issue/5-a")))?.block, undefined)
-  const out = await fire("tool_call", shell("bash", "cat .env"))
+test("integration: a delivery command that also names an environment file stays blocked", async () => {
+  const { fire } = setup()
+  assert.equal((await fire("tool_call", shell("bash", "git push origin issue/5-a")))?.block, undefined)
+  const out = await fire("tool_call", shell("bash", "cp .env.example .env && git push origin issue/5-a"))
   assert.equal(out?.block, true)
   assert.match(out?.reason ?? "", /Environment files hold secrets/)
 })
@@ -315,7 +305,7 @@ test("integration: the orchestrator must delegate builds and container runs", as
 })
 
 test("integration: subagents may run builds and containers", async () => {
-  const { fire } = setup(false, true)
+  const { fire } = setup(true)
   assert.equal((await fire("tool_call", shell("bash", "bash backend/scripts/dotnet-in-docker.sh test x")))?.block, undefined)
   assert.equal((await fire("tool_call", shell("bash", "docker run --rm alpine true")))?.block, undefined)
   assert.equal((await fire("tool_call", shell("bash", "docker volume rm data")))?.block, true)
