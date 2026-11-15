@@ -4,9 +4,9 @@
 // It carries the guard layer Pi has in extensions/safety-guard.ts:
 //
 // 1. Bash: destructive commands (container/volume deletion, prune, compose down -v,
-//    git reset --hard, force push, the `--delete` and `--mirror` push forms,
-//    git clean -f, sudo) are blocked. The check is fail-open:
-//    an internal error lets the command through.
+//    git reset --hard, force push, the `--delete`, `--mirror` and refspec-deleting
+//    (`:branch`, `+sha:branch`) push forms, git clean -f, sudo) are blocked. The check
+//    is fail-open: an internal error lets the command through.
 // 2. Bash: builds, test runs and container runs (docker run|build|exec, docker compose
 //    up|run|build|exec, the dotnet-in-docker.sh wrapper) run only in a subagent. Read-only
 //    docker queries stay allowed. Fail-closed.
@@ -16,7 +16,8 @@
 //
 // Delivery is not gated: a non-force `git push` and `gh pr create|merge|edit` are allowed
 // in any session. The destructive table above still blocks the command forms it names:
-// force, `--delete` and `--mirror` pushes stay blocked.
+// force, `--delete`, `--mirror` and refspec-deleting (`:branch`, `+sha:branch`) pushes stay
+// blocked.
 //
 // The matching logic is a port of the Pi extension, not a rewrite: the labels and the
 // patterns are identical, and tests/claude-differential.test.ts runs the same corpus through
@@ -37,6 +38,7 @@ const DESTRUCTIVE = [
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--delete\b/, "git push --delete"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--mirror\b/, "git push --mirror"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(:\S|\+\S*:\S*)/, "git push :refspec"],
   [/\bgit\b[^;&|]*\bclean\s+-\w*f/, "git clean -f"],
   [/(^|[;&|(]|\s)sudo\s/, "sudo"],
 ]

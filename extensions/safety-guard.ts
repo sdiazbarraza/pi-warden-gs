@@ -1,8 +1,8 @@
 // Safety guard — tool_call checks for pi sessions and their subagents.
 //
 // 1. bash: blocks destructive commands (container/volume deletion, prune,
-//    compose down -v, git reset --hard, force push, the `--delete` and
-//    `--mirror` push forms, git clean -f, sudo).
+//    compose down -v, git reset --hard, force push, the `--delete`, `--mirror` and
+//    refspec-deleting (`:branch`, `+sha:branch`) push forms, git clean -f, sudo).
 //    Matches anywhere in the command line, so chains and `git -C <path>` forms
 //    are caught. This check stays fail-open: an internal error passes the call.
 // 2. bash / bash_background / monitor: a command that names an environment file
@@ -15,7 +15,8 @@
 //
 // Delivery is not gated: a non-force `git push` and `gh pr create|merge|edit` are
 // allowed in any session. The destructive table above still blocks the command forms
-// it names: force, `--delete` and `--mirror` pushes stay blocked.
+// it names: force, `--delete`, `--mirror` and refspec-deleting (`:branch`, `+sha:branch`)
+// pushes stay blocked.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 
@@ -29,6 +30,7 @@ const DESTRUCTIVE: Array<[RegExp, string]> = [
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(--force\b|--force-with-lease\b|-f\b)/, "git push --force"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--delete\b/, "git push --delete"],
   [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s--mirror\b/, "git push --mirror"],
+  [/\bgit\b[^;&|]*\bpush\b[^;&|]*\s(:\S|\+\S*:\S*)/, "git push :refspec"],
   [/\bgit\b[^;&|]*\bclean\s+-\w*f/, "git clean -f"],
   [/(^|[;&|(]|\s)sudo\s/, "sudo"],
 ]

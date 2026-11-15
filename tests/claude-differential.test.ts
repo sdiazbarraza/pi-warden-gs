@@ -38,6 +38,17 @@ const CORPUS: string[] = [
   "git push --mirror git@github.com:org/repo.git",
   "git -C /tmp push --delete issue/5-a",
   "git -C /tmp push --mirror",
+  // a refspec destroys a remote ref without a flag
+  "git push origin :issue/5-a",
+  "git push origin :refs/heads/issue/5-a",
+  "git push origin +0123abc:issue/5-a",
+  "git -C /tmp push origin :issue/5-a",
+  // a normal branch push names a non-empty source side and no force prefix
+  "git push origin main",
+  "git push origin feature/x",
+  "git push -u origin feat/29-port-and-scripts",
+  "git push --follow-tags origin main",
+  "git -C /tmp push origin main",
   "git clean -f",
   "git clean -fd",
   "sudo rm -rf /var/log",
@@ -183,6 +194,7 @@ test("the corpus keeps covering every destructive label", () => {
     "git push --force",
     "git push --delete",
     "git push --mirror",
+    "git push :refspec",
     "git clean -f",
     "sudo",
   ]) {

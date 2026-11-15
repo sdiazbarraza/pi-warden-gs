@@ -112,6 +112,47 @@ for (const [label, command] of REF_DESTROYING_PUSHES) {
   })
 }
 
+// A refspec destroys remote refs without a flag: an empty source side deletes the branch
+// (`git push origin :branch`) and a force prefix overwrites it (`git push origin +sha:branch`),
+// so both hit the same row as `--delete`.
+const REFSPEC_DELETING_PUSHES = [
+  "git push origin :issue/5-a",
+  "git push origin :refs/heads/issue/5-a",
+  "git push origin +0123abc:issue/5-a",
+  "git -C /tmp/repo push origin :issue/5-a",
+  "git -C /tmp/repo push origin +0123abc:refs/heads/issue/5-a",
+]
+
+// A normal push names a non-empty source side and carries no force prefix.
+const NORMAL_PUSHES = [
+  "git push origin main",
+  "git push origin feature/x",
+  "git push -u origin feat/29-port-and-scripts",
+  "git push --follow-tags origin main",
+  "git -C /tmp/repo push origin main",
+  "git -C /tmp/repo push -u origin feat/29-port-and-scripts",
+]
+
+test("integration: a push whose refspec deletes or forces a remote ref is blocked", async () => {
+  const { fire } = setup()
+  for (const command of REFSPEC_DELETING_PUSHES) {
+    const out = await fire("tool_call", shell("bash", command))
+    assert.equal(out?.block, true, command)
+    assert.equal(
+      out?.reason,
+      `safety-guard: "git push :refspec" is blocked. If the human explicitly authorized it, ask them to run it themselves.`,
+      command,
+    )
+  }
+})
+
+test("integration: the normal branch pushes stay allowed", async () => {
+  const { fire } = setup()
+  for (const command of NORMAL_PUSHES) {
+    assert.equal((await fire("tool_call", shell("bash", command)))?.block, undefined, command)
+  }
+})
+
 // The execution-time environment-file rule: a command that names a .env file is blocked
 // in every host, publisher included.
 const ENV_BLOCKED_CASES: Array<[string, string]> = [

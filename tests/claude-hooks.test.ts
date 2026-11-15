@@ -150,6 +150,43 @@ test("still blocks force push and docker volume rm in the main session", () => {
   assert.equal(deniedReason(volume.stdout), DESTRUCTIVE_BLOCKED("docker volume rm"))
 })
 
+// A refspec destroys remote refs without a flag: an empty source side deletes the branch
+// (`git push origin :branch`) and a force prefix overwrites it (`git push origin +sha:branch`),
+// so both hit the same row as `--delete`.
+const REFSPEC_DELETING_PUSHES = [
+  "git push origin :issue/5-a",
+  "git push origin :refs/heads/issue/5-a",
+  "git push origin +0123abc:issue/5-a",
+  "git -C /tmp/repo push origin :issue/5-a",
+  "git -C /tmp/repo push origin +0123abc:refs/heads/issue/5-a",
+]
+
+// A normal push names a non-empty source side and carries no force prefix.
+const NORMAL_PUSHES = [
+  "git push origin main",
+  "git push origin feature/x",
+  "git push -u origin feat/29-port-and-scripts",
+  "git push --follow-tags origin main",
+  "git -C /tmp/repo push origin main",
+  "git -C /tmp/repo push -u origin feat/29-port-and-scripts",
+]
+
+test("blocks a push whose refspec deletes or forces a remote ref", () => {
+  for (const command of REFSPEC_DELETING_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(deniedReason(result.stdout), DESTRUCTIVE_BLOCKED("git push :refspec"), command)
+  }
+})
+
+test("allows the normal branch pushes", () => {
+  for (const command of NORMAL_PUSHES) {
+    const result = runHook("safety-guard.mjs", payload({ tool_input: { command } }))
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), "", command)
+  }
+})
+
 // --- environment-file gate ------------------------------------------------
 
 const ENV_CASES: Array<[string, string]> = [
