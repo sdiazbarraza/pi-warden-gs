@@ -12,6 +12,11 @@
 // 2. bash / bash_background / monitor: a command that names an environment file
 //    (".env" or ".env.*", except the exact ".env.example") is blocked everywhere:
 //    environment files hold secrets (fail-closed).
+//
+// Known limits of the two read-only allowances, recorded as follow-ups rather than fixed
+// here: the `psql -c` proof does not vet extra flags, so a command that also passes a
+// script file through `-f` would be allowed, and `WITH` can carry a data-modifying CTE.
+// Closing either one needs its own row and its own cases.
 // 3. bash / bash_background / monitor: builds, test runs and container runs
 //    (dotnet-in-docker.sh, docker run|build|exec, docker compose up|run|build|exec)
 //    run only in a gentle-pi child (GENTLE_PI_AGENTS_CHILD=1); the orchestrator must

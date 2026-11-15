@@ -16,6 +16,11 @@
 //    `docker exec` with a read-only inner command (psql `-c` SELECT/WITH, redis-cli
 //    GET/INFO, cat, ls, head, tail, wc) and a `docker compose run` carrying both `--rm`
 //    and `--no-deps`. Fail-closed.
+//
+// Known limits of the two read-only allowances, recorded as follow-ups rather than fixed
+// here: the `psql -c` proof does not vet extra flags, so a command that also passes a
+// script file through `-f` would be allowed, and `WITH` can carry a data-modifying CTE.
+// Closing either one needs its own row and its own cases.
 // 3. Bash: a command that names an environment file (".env" or ".env.*", except the
 //    exact ".env.example") is blocked everywhere: environment files hold secrets.
 //    Fail-closed.
