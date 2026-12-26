@@ -42,6 +42,7 @@ interface Harness {
   registeredCommands: string[]
   registeredTools: string[]
   emitTool(toolName: string, args: Record<string, unknown>, toolCallId?: string, parentToolCallId?: string): Promise<void>
+  appendSession(text: string): void
   turnStart(): Promise<void>
   turnEnd(): Promise<TurnEndResult | undefined>
   dispose(): void
@@ -222,6 +223,10 @@ async function activate(options: HarnessOptions = {}): Promise<Harness> {
         },
         ctx,
       )
+    },
+    appendSession(text: string) {
+      if (sessionFile === undefined) throw new Error("the harness needs a sessionBinding to append session entries")
+      appendFileSync(sessionFile, text)
     },
     async turnStart() {
       await pi.emit("turn_start", { type: "turn_start" }, ctx)
@@ -568,6 +573,39 @@ test("S3: an unreadable task store degrades to no disponible and lets the turn c
   })
 })
 
+test("S6 regression: the incremental session scan picks up a profile clear entry appended mid-session", async () => {
+  const profiles = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "organic",
+    profiles: {
+      organic: { orchestrator: { model: "provider/model" } },
+      full: { orchestrator: { model: "provider/model" } },
+    },
+    workflow: {
+      organic: { orchestratorMode: "organic" },
+      full: { orchestratorMode: "full-delegation" },
+    },
+  }
+  await withHarness({ profiles, sessionBinding: { profile: "full", origin: "user" } }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.match(injected(await harness.turnEnd()).content, /full-delegation/)
+    harness.appendSession(
+      `${JSON.stringify({
+        type: "custom",
+        id: "e2",
+        parentId: "e1",
+        timestamp: new Date(NOW).toISOString(),
+        customType: "gentle-pi.session-profile/v1",
+        data: { kind: "clear", startup: "none" },
+      })}\n`,
+    )
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined, "the appended clear entry must resolve organic")
+    assert.equal(degradations(harness).length, 0)
+  })
+})
+
 test("S10 regression: nested tool executions carrying a non-empty parentToolCallId are ignored", async () => {
   await withHarness({}, async (harness) => {
     await harness.emitTool("write", { path: "src/a.ts", content: "x" }, "call_nested_write", "parent_call_1")
@@ -642,6 +680,52 @@ test("S4 regression: a torn final session line after a trailing newline is toler
       assert.doesNotMatch(JSON.stringify(harness.notices), /archivo de sesión ilegible/)
     },
   )
+})
+
+test("S8 regression: a torn line in the middle of the session JSONL is skipped while valid entries remain", async () => {
+  const profiles = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "organic",
+    profiles: {
+      organic: { orchestrator: { model: "provider/model" } },
+      full: { orchestrator: { model: "provider/model" } },
+    },
+    workflow: {
+      organic: { orchestratorMode: "organic" },
+      full: { orchestratorMode: "full-delegation" },
+    },
+  }
+  await withHarness(
+    {
+      profiles,
+      sessionBinding: { profile: "full", origin: "user" },
+      appendSession: '{"type":"message","id":"torn","parentId":"e1",\n{"type":"message","id":"e2","parentId":"e1","timestamp":"2026-12-12T15:00:00.000Z"}\n',
+    },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      const content = injected(await harness.turnEnd()).content
+      assert.match(content, /full-delegation/)
+      assert.match(content, /gentle-ai-worker/)
+      assert.doesNotMatch(JSON.stringify(harness.notices), /archivo de sesión ilegible/)
+    },
+  )
+})
+
+test("S8 regression: a session file with malformed lines and zero valid entries still fails as unreadable", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-warden-gs-session-"))
+  try {
+    const sessionFile = join(dir, "session.jsonl")
+    writeFileSync(sessionFile, '{"type":"message","id":"torn"\n')
+    const mode = guardCore.resolveOrchestratorMode({
+      env: { GENTLE_PI_CONFIG_HOME: join(dir, "config") },
+      sessionFile,
+    })
+    assert.equal(mode.available, false)
+    assert.match(mode.available ? "" : mode.cause, /archivo de sesión ilegible/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 // ---------------------------------------------------------------- S3: explicit classification and profile map

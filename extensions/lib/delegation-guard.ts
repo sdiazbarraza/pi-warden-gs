@@ -15,7 +15,7 @@
  * assistant's prose. The classification and the work-to-profile table below are explicit and tested.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 
@@ -586,52 +586,136 @@ type ProfileChoice =
 	| { status: "named"; name: string; origin: "user" | "inherited" }
 	| { status: "failure"; cause: string }
 
-/** Reads the newest session-profile family entry on the session file's active branch. */
+interface SessionScanEntry {
+	id?: string
+	parentId?: string
+	profile?: { customType: string; data?: unknown }
+}
+
+interface SessionFileScan {
+	offset: number
+	pending: string
+	entries: SessionScanEntry[]
+	malformedCount: number
+	malformedCause?: string
+}
+
+const sessionScanCache = new Map<string, SessionFileScan>()
+const MAX_SESSION_SCAN_FILES = 32
+
+function pushSessionLine(state: SessionFileScan, rawLine: string): void {
+	const line = rawLine.trim()
+	if (line.length === 0) return
+	try {
+		const parsed = JSON.parse(line) as unknown
+		if (!isRecord(parsed)) return
+		const id = typeof parsed.id === "string" ? parsed.id : undefined
+		const parentId = typeof parsed.parentId === "string" ? parsed.parentId : undefined
+		let profile: SessionScanEntry["profile"]
+		if (
+			parsed.type === "custom" &&
+			typeof parsed.customType === "string" &&
+			parsed.customType.startsWith("gentle-pi.session-profile/")
+		) {
+			profile = { customType: parsed.customType, ...(parsed.data === undefined ? {} : { data: parsed.data }) }
+		}
+		const entry: SessionScanEntry = {
+			...(id === undefined ? {} : { id }),
+			...(parentId === undefined ? {} : { parentId }),
+			...(profile === undefined ? {} : { profile }),
+		}
+		state.entries.push(entry)
+	} catch (error) {
+		state.malformedCount += 1
+		state.malformedCause = causeOf(error)
+	}
+}
+
+/** Reads only bytes appended since the last turn; truncation resets that file's scan. */
+function scanSessionFile(file: string): { ok: true; state: SessionFileScan } | { ok: false; cause: string } {
+	let fd: number
+	try {
+		fd = openSync(file, "r")
+	} catch (error) {
+		return { ok: false, cause: `no se pudo leer el archivo de sesión: ${causeOf(error)}` }
+	}
+	try {
+		const size = fstatSync(fd).size
+		let state = sessionScanCache.get(file)
+		if (state === undefined || size < state.offset) {
+			state = { offset: 0, pending: "", entries: [], malformedCount: 0 }
+		}
+		if (size > state.offset) {
+			const length = size - state.offset
+			const buffer = Buffer.allocUnsafe(length)
+			let read = 0
+			while (read < length) {
+				const chunk = readSync(fd, buffer, read, length - read, state.offset + read)
+				if (chunk <= 0) break
+				read += chunk
+			}
+			const text = buffer.subarray(0, read).toString("utf8")
+			state.offset += read
+			const lines = (state.pending + text).split("\n")
+			state.pending = lines.pop() ?? ""
+			for (const line of lines) pushSessionLine(state, line)
+			if (state.pending.trim().length > 0) {
+				const pendingLine = state.pending
+				try {
+					JSON.parse(pendingLine)
+					pushSessionLine(state, pendingLine)
+					state.pending = ""
+				} catch {
+					// A writer may still be completing this line; keep it pending.
+				}
+			}
+		}
+		if (!sessionScanCache.has(file)) {
+			sessionScanCache.set(file, state)
+			if (sessionScanCache.size > MAX_SESSION_SCAN_FILES) {
+				const oldest = sessionScanCache.keys().next().value
+				if (oldest !== undefined) sessionScanCache.delete(oldest)
+			}
+		} else {
+			sessionScanCache.set(file, state)
+		}
+		return { ok: true, state }
+	} catch (error) {
+		return { ok: false, cause: `no se pudo leer el archivo de sesión: ${causeOf(error)}` }
+	} finally {
+		try {
+			closeSync(fd)
+		} catch {
+			// Closing a read-only descriptor never changes the guard decision.
+		}
+	}
+}
+
+/** Reads the newest session-profile family entry on the session file's active branch from the incremental scan. */
 function readSessionProfileChoice(file: string | undefined): ProfileChoice {
 	if (file === undefined || file.length === 0) return { status: "none" }
 	if (!existsSync(file)) return { status: "none" }
-	let text: string
-	try {
-		text = readFileSync(file, "utf8")
-	} catch (error) {
-		return { status: "failure", cause: `no se pudo leer el archivo de sesión: ${causeOf(error)}` }
+	const scanned = scanSessionFile(file)
+	if (!scanned.ok) return { status: "failure", cause: scanned.cause }
+	const state = scanned.state
+	if (state.malformedCount > 0 && state.entries.length === 0) {
+		return { status: "failure", cause: `archivo de sesión ilegible: ${state.malformedCause ?? "JSON inválido"}` }
 	}
-	const lines = text.split("\n")
-	let lastNonEmpty = -1
-	for (let index = 0; index < lines.length; index += 1) {
-		if (lines[index]!.trim().length > 0) lastNonEmpty = index
-	}
-	const entries: Record<string, unknown>[] = []
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = lines[index]!.trim()
-		if (line.length === 0) continue
-		try {
-			const parsed = JSON.parse(line) as unknown
-			if (isRecord(parsed)) entries.push(parsed)
-		} catch (error) {
-			// A live-appended file can end with a torn line before its trailing newline; tolerate only that line.
-			if (index === lastNonEmpty) continue
-			return { status: "failure", cause: `archivo de sesión ilegible: ${causeOf(error)}` }
-		}
-	}
-	if (entries.length === 0) return { status: "none" }
+	if (state.entries.length === 0) return { status: "none" }
 	const parentOf = new Map<string, string | undefined>()
 	let leaf: string | undefined
-	for (const entry of entries) {
-		const id = typeof entry.id === "string" ? entry.id : undefined
-		if (id === undefined) continue
-		parentOf.set(id, typeof entry.parentId === "string" ? entry.parentId : undefined)
-		leaf = id
+	for (const entry of state.entries) {
+		if (entry.id === undefined) continue
+		parentOf.set(entry.id, entry.parentId)
+		leaf = entry.id
 	}
 	const active = new Set<string>()
 	for (let id = leaf; id !== undefined && !active.has(id); id = parentOf.get(id)) active.add(id)
-	let newest: Record<string, unknown> | undefined
-	for (const entry of entries) {
-		const id = typeof entry.id === "string" ? entry.id : undefined
-		if (id !== undefined && !active.has(id)) continue
-		if (entry.type !== "custom" || typeof entry.customType !== "string") continue
-		if (!entry.customType.startsWith("gentle-pi.session-profile/")) continue
-		newest = entry
+	let newest: SessionScanEntry["profile"]
+	for (const entry of state.entries) {
+		if (entry.id !== undefined && !active.has(entry.id)) continue
+		if (entry.profile === undefined) continue
+		newest = entry.profile
 	}
 	if (newest === undefined) return { status: "none" }
 	if (newest.customType !== "gentle-pi.session-profile/v1") {
@@ -706,28 +790,39 @@ function readPinProfile(path: string, profiles: Record<string, unknown>): string
 	}
 }
 
-function resolveSharedProfileName(
-	profiles: Record<string, unknown>,
-	options: { cwd?: string; configHome: string },
-): { name?: string; failure?: string } {
-	const identity = findGitIdentity(options.cwd)
+const gitIdentityCache = new Map<string, GitIdentity | null>()
+const MAX_GIT_IDENTITY_CACHE = 32
+
+function cachedGitIdentity(cwd: string | undefined): GitIdentity | undefined {
+	if (cwd === undefined || cwd.length === 0) return undefined
+	const key = resolve(cwd)
+	const cached = gitIdentityCache.get(key)
+	if (cached !== undefined) return cached ?? undefined
+	const identity = findGitIdentity(key)
+	if (gitIdentityCache.size >= MAX_GIT_IDENTITY_CACHE) {
+		const oldest = gitIdentityCache.keys().next().value
+		if (oldest !== undefined) gitIdentityCache.delete(oldest)
+	}
+	gitIdentityCache.set(key, identity ?? null)
+	return identity
+}
+
+function resolveSharedProfileName(store: ParsedProfiles, options: { cwd?: string }): string | undefined {
+	const identity = cachedGitIdentity(options.cwd)
 	if (identity?.commonDir !== undefined) {
-		const local = readPinProfile(join(identity.commonDir, "gentle-ai", "profile-pin.json"), profiles)
-		if (local !== undefined) return { name: local }
+		const local = readPinProfile(join(identity.commonDir, "gentle-ai", "profile-pin.json"), store.profiles)
+		if (local !== undefined) return local
 	}
 	if (identity !== undefined) {
-		const repo = readPinProfile(join(identity.root, ".pi", "gentle-ai", "profile.json"), profiles)
-		if (repo !== undefined) return { name: repo }
+		const repo = readPinProfile(join(identity.root, ".pi", "gentle-ai", "profile.json"), store.profiles)
+		if (repo !== undefined) return repo
 	} else if (options.cwd !== undefined && options.cwd.length > 0) {
-		const repo = readPinProfile(join(options.cwd, ".pi", "gentle-ai", "profile.json"), profiles)
-		if (repo !== undefined) return { name: repo }
+		const repo = readPinProfile(join(options.cwd, ".pi", "gentle-ai", "profile.json"), store.profiles)
+		if (repo !== undefined) return repo
 	}
-	const store = readProfilesFile(join(options.configHome, "profiles.json"))
-	if (store.status === "valid") {
-		const active = store.file.active
-		if (active !== undefined && Object.prototype.hasOwnProperty.call(profiles, active)) return { name: active }
-	}
-	return {}
+	const active = store.active
+	if (active !== undefined && Object.prototype.hasOwnProperty.call(store.profiles, active)) return active
+	return undefined
 }
 
 /**
@@ -765,8 +860,7 @@ export function resolveOrchestratorMode(options: {
 		return { available: true, mode: "organic", source: "default" }
 	}
 	if (profileName === undefined) {
-		const shared = resolveSharedProfileName(store.file.profiles, { ...(options.cwd === undefined ? {} : { cwd: options.cwd }), configHome })
-		profileName = shared.name
+		profileName = resolveSharedProfileName(store.file, options.cwd === undefined ? {} : { cwd: options.cwd })
 	}
 	if (profileName === undefined) return { available: true, mode: "organic", source: "default" }
 	const workflow = store.file.workflow[profileName]
@@ -789,29 +883,61 @@ export function resolveSubagentTasksRoot(options: { env?: DelegationEnv; homeDir
 	return join(home, ".gentle-shell", "agent", "gentle-agents", "tasks")
 }
 
+interface CachedTaskRecord {
+	mtimeMs: number
+	size: number
+	task: SubagentTask
+}
+
+const taskRecordCache = new Map<string, Map<string, CachedTaskRecord>>()
+const MAX_TASK_CACHE_ROOTS = 16
+const MAX_TASK_CACHE_FILES = 512
+
 /**
  * Every task record in the store. An unreadable directory or a malformed record throws so the caller reports one
- * `no disponible` line with the cause instead of silently reporting "no subagents".
+ * `no disponible` line with the cause instead of silently reporting "no subagents". Unchanged files (same mtime and
+ * size) reuse the cached record instead of being re-read and re-parsed each turn.
  */
 export function readSubagentTasks(root: string): SubagentTask[] {
+	let cache = taskRecordCache.get(root)
+	if (cache === undefined) {
+		cache = new Map()
+		taskRecordCache.set(root, cache)
+		if (taskRecordCache.size > MAX_TASK_CACHE_ROOTS) {
+			const oldest = taskRecordCache.keys().next().value
+			if (oldest !== undefined) taskRecordCache.delete(oldest)
+		}
+	}
+	const names = readdirSync(root)
+	const present = new Set(names)
+	for (const cachedName of cache.keys()) {
+		if (!present.has(cachedName)) cache.delete(cachedName)
+	}
 	const tasks: SubagentTask[] = []
-	for (const name of readdirSync(root)) {
+	for (const name of names) {
 		if (!name.endsWith(".json")) continue
-		tasks.push(readTask(root, name))
+		tasks.push(readTask(root, name, cache))
 	}
 	return tasks
 }
 
-function readTask(root: string, name: string): SubagentTask {
+function readTask(root: string, name: string, cache: Map<string, CachedTaskRecord>): SubagentTask {
 	const file = join(root, name)
-	let text: string
-	let fileMtimeMs: number
+	let stat: ReturnType<typeof statSync>
 	try {
-		text = readFileSync(file, "utf8")
-		fileMtimeMs = Math.round(statSync(file).mtimeMs)
+		stat = statSync(file)
 	} catch (error) {
 		throw new Error(`${name}: ${causeOf(error)}`)
 	}
+	const cached = cache.get(name)
+	if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.task
+	let text: string
+	try {
+		text = readFileSync(file, "utf8")
+	} catch (error) {
+		throw new Error(`${name}: ${causeOf(error)}`)
+	}
+	const fileMtimeMs = Math.round(stat.mtimeMs)
 	let parsed: unknown
 	try {
 		parsed = JSON.parse(text)
@@ -826,7 +952,7 @@ function readTask(root: string, name: string): SubagentTask {
 		throw new Error(`${name}: el registro "task" no trae id y status`)
 	}
 	const lastActivityAt = typeof record.lastActivityAt === "number" ? record.lastActivityAt : fileMtimeMs
-	return {
+	const task: SubagentTask = {
 		id: record.id,
 		status: record.status,
 		parentSessionId: typeof record.parentSessionId === "string" && record.parentSessionId.length > 0 ? record.parentSessionId : undefined,
@@ -834,6 +960,12 @@ function readTask(root: string, name: string): SubagentTask {
 		lastActivityMs: Math.round(lastActivityAt),
 		fileMtimeMs,
 	}
+	if (cache.size >= MAX_TASK_CACHE_FILES) {
+		const oldest = cache.keys().next().value
+		if (oldest !== undefined) cache.delete(oldest)
+	}
+	cache.set(name, { mtimeMs: stat.mtimeMs, size: stat.size, task })
+	return task
 }
 
 /** A positive integer override from the environment, or `fallback` when absent, empty or not positive. */
