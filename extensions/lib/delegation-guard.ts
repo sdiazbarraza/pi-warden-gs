@@ -80,6 +80,7 @@ export interface SubagentTask {
 	id: string
 	status: string
 	parentSessionId: string | undefined
+	sessionPath: string | undefined
 	lastActivityMs: number
 	fileMtimeMs: number
 }
@@ -143,6 +144,164 @@ function editSurfaceOf(raw: string | undefined, cwd?: string): string | undefine
 	const rel = relative(cwd, path)
 	if (rel.length > 0 && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel)) return rel
 	return path
+}
+
+/** Quote-aware split on shell control operators (`&&`, `||`, `;`, `|`, newline) into token arrays. */
+function tokenizeShellSegments(command: string): string[][] {
+	const segments: string[][] = []
+	let current: string[] = []
+	let token = ""
+	let hasToken = false
+	let quote: "'" | '"' | null = null
+	const pushToken = (): void => {
+		if (hasToken) {
+			current.push(token)
+			token = ""
+			hasToken = false
+		}
+	}
+	const pushSegment = (): void => {
+		pushToken()
+		if (current.length > 0) segments.push(current)
+		current = []
+	}
+	for (let index = 0; index < command.length; index += 1) {
+		const char = command[index]!
+		if (quote === "'") {
+			if (char === "'") quote = null
+			else token += char
+			hasToken = true
+			continue
+		}
+		if (quote === '"') {
+			if (char === "\\" && index + 1 < command.length) {
+				token += command[index + 1]
+				index += 1
+			} else if (char === '"') {
+				quote = null
+			} else {
+				token += char
+			}
+			hasToken = true
+			continue
+		}
+		if (char === "\\" && index + 1 < command.length) {
+			token += command[index + 1]
+			index += 1
+			hasToken = true
+			continue
+		}
+		if (char === "'" || char === '"') {
+			quote = char
+			hasToken = true
+			continue
+		}
+		if (char === " " || char === "\t" || char === "\r") {
+			pushToken()
+			continue
+		}
+		if (char === "\n" || char === ";") {
+			pushSegment()
+			continue
+		}
+		if ((char === "&" && command[index + 1] === "&") || (char === "|" && command[index + 1] === "|")) {
+			pushSegment()
+			index += 1
+			continue
+		}
+		if (char === "|") {
+			pushSegment()
+			continue
+		}
+		token += char
+		hasToken = true
+	}
+	pushSegment()
+	return segments
+}
+
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
+const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash"])
+const MAX_WRAPPER_DEPTH = 8
+
+function baseCommand(token: string): string {
+	return basename(token).toLowerCase()
+}
+
+/** Unwraps shell wrappers (`sh -c`, `nohup`, `timeout`, `xargs`, `env`, `command`, `exec`, `sudo`) recursively. */
+function leafCommandsFromTokens(input: readonly string[], depth: number): string[][] {
+	if (input.length === 0) return []
+	if (depth > MAX_WRAPPER_DEPTH) return [[...input]]
+	let tokens = [...input]
+	while (tokens.length > 0 && ENV_ASSIGNMENT.test(tokens[0]!)) tokens.shift()
+	if (tokens.length === 0) return []
+	const base = baseCommand(tokens[0]!)
+	if (SHELL_WRAPPERS.has(base)) {
+		const flagIndex = tokens.findIndex((token, index) => index > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(token))
+		const inner = flagIndex === -1 ? undefined : tokens[flagIndex + 1]
+		if (inner !== undefined) {
+			const leaves: string[][] = []
+			for (const segment of tokenizeShellSegments(inner)) leaves.push(...leafCommandsFromTokens(segment, depth + 1))
+			return leaves
+		}
+		return [tokens]
+	}
+	if (base === "nohup") return leafCommandsFromTokens(tokens.slice(1), depth + 1)
+	if (base === "timeout") {
+		let index = 1
+		const takesArg = new Set(["-s", "--signal", "-k", "--kill-after"])
+		while (index < tokens.length && tokens[index]!.startsWith("-")) {
+			index += takesArg.has(tokens[index]!) ? 2 : 1
+		}
+		if (index < tokens.length) index += 1
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	if (base === "xargs") {
+		let index = 1
+		const takesArg = new Set([
+			"-n", "--max-args", "-I", "-P", "--max-procs", "-L", "--max-lines", "-s", "--max-chars", "-d", "--delimiter", "-E", "--eof", "-a", "--arg-file",
+		])
+		while (index < tokens.length && tokens[index]!.startsWith("-")) {
+			index += takesArg.has(tokens[index]!) ? 2 : 1
+		}
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	if (base === "env") {
+		let index = 1
+		const takesArg = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])
+		while (index < tokens.length) {
+			const token = tokens[index]!
+			if (token.startsWith("-")) index += takesArg.has(token) ? 2 : 1
+			else if (ENV_ASSIGNMENT.test(token)) index += 1
+			else break
+		}
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	if (base === "command") {
+		let index = 1
+		while (index < tokens.length && tokens[index]!.startsWith("-")) index += 1
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	if (base === "exec") {
+		let index = 1
+		const takesArg = new Set(["-a"])
+		while (index < tokens.length && tokens[index]!.startsWith("-")) {
+			index += takesArg.has(tokens[index]!) ? 2 : 1
+		}
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	if (base === "sudo") {
+		let index = 1
+		const takesArg = new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"])
+		while (index < tokens.length) {
+			const token = tokens[index]!
+			if (token.startsWith("-")) index += takesArg.has(token) ? 2 : 1
+			else if (ENV_ASSIGNMENT.test(token)) index += 1
+			else break
+		}
+		return leafCommandsFromTokens(tokens.slice(index), depth + 1)
+	}
+	return [tokens]
 }
 
 function commandSegments(command: string): string[] {
@@ -437,7 +596,6 @@ function resolveSharedProfileName(
 export function resolveOrchestratorMode(options: {
 	env?: DelegationEnv
 	cwd?: string
-	sessionId?: string
 	sessionFile?: string
 	homeDir?: string
 } = {}): OrchestratorModeResolution {
@@ -530,6 +688,7 @@ function readTask(root: string, name: string): SubagentTask {
 		id: record.id,
 		status: record.status,
 		parentSessionId: typeof record.parentSessionId === "string" && record.parentSessionId.length > 0 ? record.parentSessionId : undefined,
+		sessionPath: textOf(record.sessionPath),
 		lastActivityMs: Math.round(lastActivityAt),
 		fileMtimeMs,
 	}
@@ -564,10 +723,13 @@ export interface DelegationGuardDecision {
 	details: Record<string, unknown>
 }
 
-/** Gentle Shell's non-terminal task statuses (`FINISHED_STATUSES` is the complement). */
-const NON_FINISHED_TASK_STATUSES = new Set(["queued", "running", "waiting"])
-/** Gentle Shell's finished task statuses (`lib/agents-protocol.ts` `FINISHED_STATUSES`). */
-const FINISHED_TASK_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out"])
+/**
+ * Gentle Shell's finished task statuses, derived from the protocol's `FINISHED_STATUSES`
+ * (`lib/agents-protocol.ts`). Every other status, including unknown ones not named by the protocol, is a
+ * non-finished child so it is never silently ignored by the guard.
+ */
+export const FINISHED_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "timed_out"])
+
 
 function bounded(value: string, max = 400): string {
 	const line = value.replace(/\s+/g, " ").trim()
@@ -645,7 +807,7 @@ export function delegationGuardDecision(options: {
 		`perfil activo: ${profile} · fuente del modo: ${options.mode.source}`,
 		`evidencia observada: ${evidence}`,
 	]
-	const nonFinished = [...options.tasks].filter((task) => NON_FINISHED_TASK_STATUSES.has(task.status))
+	const nonFinished = [...options.tasks].filter((task) => !FINISHED_TASK_STATUSES.has(task.status))
 	const unfinishedLines: string[] = []
 	if (nonFinished.length > 0) {
 		unfinishedLines.push(`subagentes no terminados de esta sesión: ${nonFinished.map((task) => task.id).join(", ")}`)
@@ -663,19 +825,24 @@ export function delegationGuardDecision(options: {
 	const children = [...options.tasks]
 		.filter((task) => FINISHED_TASK_STATUSES.has(task.status))
 		.sort((left, right) => right.lastActivityMs - left.lastActivityMs || left.id.localeCompare(right.id))
+	const continuable = children.filter((task) => task.sessionPath !== undefined)
+	const nonContinuable = children.filter((task) => task.sessionPath === undefined)
 	const header = [
 		`${command} · full-delegation: el orquestador hizo trabajo delegable por sí mismo; no cierres el turno sin delegar`,
 		...sharedHeader,
 		...unfinishedLines,
+		...(nonContinuable.length > 0
+			? [`subagentes terminados sin sessionPath (no continuables): ${nonContinuable.map((task) => task.id).join(", ")}`]
+			: []),
 	]
-	const candidate = children[0]
+	const candidate = continuable[0]
 	if (candidate !== undefined) {
 		const prompt = `Retomar el trabajo pendiente que el orquestador hizo por sí mismo (${observedSummary(observations)})`
 		const action = `subagent_continue({ task_id: ${JSON.stringify(candidate.id)}, prompt: ${JSON.stringify(prompt)} })`
 		return {
 			content: [
 				...header,
-				`subagentes idle o detenidos de esta sesión: ${children.map((task) => task.id).join(", ")}`,
+				`subagentes idle o detenidos de esta sesión: ${continuable.map((task) => task.id).join(", ")}`,
 				`acción obligatoria: ${action}`,
 			].join("\n"),
 			block: true,

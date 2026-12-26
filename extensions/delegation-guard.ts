@@ -76,15 +76,20 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 
 	// Observed always, regardless of any monitor being active (gs-monitor#68); reading Pi's real tool events,
 	// never the assistant's prose (gs-monitor#46).
-	pi.on("tool_execution_start", (event: { toolName?: unknown; args?: unknown; toolCallId?: unknown }, ctx: GuardContext) => {
-		try {
-			if (isDelegationLaunchEvent(event)) delegatedInTurn = true
-			const observation = observeToolEvent(event, ctx?.cwd)
-			if (observation !== undefined) observations.push(observation)
-		} catch {
-			// Observing a tool never breaks the tool call itself.
-		}
-	})
+	pi.on(
+		"tool_execution_start",
+		(event: { toolName?: unknown; args?: unknown; toolCallId?: unknown; parentToolCallId?: unknown }, ctx: GuardContext) => {
+			try {
+				const parentToolCallId = event.parentToolCallId
+				if (typeof parentToolCallId === "string" && parentToolCallId.trim().length > 0) return
+				if (isDelegationLaunchEvent(event)) delegatedInTurn = true
+				const observation = observeToolEvent(event, ctx?.cwd)
+				if (observation !== undefined) observations.push(observation)
+			} catch {
+				// Observing a tool never breaks the tool call itself.
+			}
+		},
+	)
 
 	pi.on("turn_end", async (event: { entries?: unknown[] } | undefined, ctx: GuardContext) => {
 		const observed = observations.splice(0, observations.length)
@@ -101,7 +106,6 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 				env,
 				...(ctx?.cwd === undefined ? {} : { cwd: ctx.cwd }),
 				...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
-				sessionId: own,
 				...(ctx?.sessionManager?.getSessionFile?.() === undefined ? {} : { sessionFile: ctx.sessionManager.getSessionFile() }),
 			})
 			if (!mode.available) {
