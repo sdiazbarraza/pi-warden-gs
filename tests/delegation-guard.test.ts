@@ -686,9 +686,105 @@ test("S3: tool classification and work-profile map are explicit and cover writes
   const testCall = guardCore.classifyToolEvent({ toolName: "bash", args: { command: "npm test" } }, CWD)
   assert.deepEqual({ kind: testCall?.kind, delegable: testCall?.delegable, command: testCall?.command }, { kind: "test", delegable: true, command: "npm test" })
   assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "pnpm build" } }, CWD)?.kind, "build")
-  assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "kubectl get pods" } }, CWD)?.kind, "container")
+  assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "kubectl apply -f deploy.yaml" } }, CWD)?.kind, "container")
   const read = guardCore.classifyToolEvent({ toolName: "read", args: { path: "src/a.ts" } }, CWD)
   assert.equal(read?.kind, "read")
   assert.equal(read?.delegable, false)
   assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "git status" } }, CWD)?.delegable, false)
+})
+
+test("S5 regression: shell classifier unwraps wrappers and narrows read-only container and make commands", () => {
+  const classify = (command: string) => guardCore.classifyToolEvent({ toolName: "bash", args: { command } }, CWD)
+  for (const [command, kind] of [
+    ['sh -c "npm test"', "test"],
+    ["bash -lc 'docker compose up -d'", "container"],
+    ["nohup npm test", "test"],
+    ["timeout 30 npm test", "test"],
+    ["xargs make test", "test"],
+    ["env FOO=1 command npm test", "test"],
+    ["sudo -u root docker build .", "container"],
+  ] as const) {
+    const result = classify(command)
+    assert.equal(result?.kind, kind, `${command} should classify as ${kind}, got ${result?.kind}`)
+    assert.equal(result?.delegable, true, `${command} should be delegable`)
+    assert.equal(result?.command, command, "evidence keeps the original full command")
+  }
+
+  for (const command of [
+    "docker ps",
+    "docker logs app",
+    "docker images",
+    "docker inspect x",
+    "docker version",
+    "docker info",
+    "docker stats",
+    "docker compose ps",
+    "docker compose logs",
+    "docker compose config",
+    "docker image ls",
+    "docker network ls",
+    "docker volume ls",
+    "kubectl get pods",
+    "kubectl describe pod p",
+    "kubectl logs p",
+    "kubectl explain pod",
+    "kubectl version",
+    "kubectl api-resources",
+    "kubectl config view",
+    "helm list",
+    "helm status x",
+    "helm get values x",
+    "helm show chart x",
+    "helm version",
+    "helm search repo x",
+    "helm history x",
+    "podman ps",
+    "podman compose logs",
+    "podman image ls",
+    "ctr inspect x",
+    "skopeo inspect x",
+    "buildah ls",
+    "buildah version",
+    "buildah info",
+    "kubectl -n prod get pods",
+    "kubectl --context prod get pods",
+    "docker compose -f docker-compose.yml ps",
+    "docker --context prod ps",
+    "helm -n prod list",
+    "make clean",
+    "make distclean",
+    "make help",
+    "printf '%s\\n' a b | xargs docker ps",
+  ]) {
+    const result = classify(command)
+    assert.equal(result?.kind, "other", `${command} should classify as other, got ${result?.kind}`)
+    assert.equal(result?.delegable, false, `${command} should not be delegable`)
+  }
+
+  for (const command of [
+    "docker compose up -d",
+    "docker build .",
+    "docker run alpine",
+    "docker exec c ls",
+    "kubectl apply -f x.yaml",
+    "kubectl delete pod p",
+    "kubectl -n prod apply -f deploy.yaml",
+    "helm install x chart",
+    "docker --context prod run alpine",
+    "docker compose -f docker-compose.yml up -d",
+  ]) {
+    assert.equal(classify(command)?.kind, "container", `${command} should classify as container`)
+    assert.equal(classify(command)?.delegable, true, `${command} should be delegable`)
+  }
+
+  for (const command of ["make", "make build", "make all", "make lint", "make clean all", "make clean build"]) {
+    assert.equal(classify(command)?.kind, "build", `${command} should classify as build`)
+    assert.equal(classify(command)?.delegable, true, `${command} should be delegable`)
+  }
+  for (const command of ["make test", "make check"]) {
+    assert.equal(classify(command)?.kind, "test", `${command} should classify as test`)
+    assert.equal(classify(command)?.delegable, true, `${command} should be delegable`)
+  }
+
+  assert.equal(classify('echo "npm test; docker ps"')?.delegable, false, "quoted command text is not a real segment")
 })

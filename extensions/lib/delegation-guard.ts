@@ -304,27 +304,169 @@ function leafCommandsFromTokens(input: readonly string[], depth: number): string
 	return [tokens]
 }
 
-function commandSegments(command: string): string[] {
-	return command
-		.split(/(?:&&|\|\||[;|\n])/)
-		.map((segment) => segment.trim())
-		.map((segment) => segment.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)+/, ""))
-		.map((segment) => segment.replace(/^sudo\s+/, ""))
-		.filter((segment) => segment.length > 0)
-}
-
-const CONTAINER_COMMAND =
-	/^(?:docker(?:\s+compose)?|docker-compose|podman(?:\s+compose)?|podman-compose|kubectl|helm|nerdctl|ctr|buildah|skopeo|oc)(?:\s|$)/i
 const TEST_COMMAND =
 	/^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|t)(?:\s|$)|(?:npx|pnpm\s+exec|yarn\s+exec|bunx)\s+(?:jest|vitest|mocha|ava|tap|tsc)(?:\s|$)|(?:jest|vitest|pytest|phpunit|rspec)(?:\s|$)|node\s+--test(?:\s|$)|python3?\s+-m\s+pytest(?:\s|$)|cargo\s+test(?:\s|$)|go\s+test(?:\s|$)|mvn\s+(?:test|verify)(?:\s|$)|(?:\.\/)?gradlew?\s+test(?:\s|$)|dotnet\s+test(?:\s|$)|deno\s+test(?:\s|$)|make\s+(?:test|check)(?:\s|$))/i
 const BUILD_COMMAND =
-	/^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)|(?:npx|pnpm\s+exec|yarn\s+exec|bunx)\s+(?:tsc|vite\s+build|next\s+build)(?:\s|$)|tsc(?:\s|$)|vite\s+build(?:\s|$)|next\s+build(?:\s|$)|cargo\s+build(?:\s|$)|go\s+build(?:\s|$)|mvn\s+(?:package|install|compile)(?:\s|$)|(?:\.\/)?gradlew?\s+(?:build|assemble|check)(?:\s|$)|dotnet\s+build(?:\s|$)|make(?:\s|$)|cmake\s+--build(?:\s|$))/i
+	/^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)|(?:npx|pnpm\s+exec|yarn\s+exec|bunx)\s+(?:tsc|vite\s+build|next\s+build)(?:\s|$)|tsc(?:\s|$)|vite\s+build(?:\s|$)|next\s+build(?:\s|$)|cargo\s+build(?:\s|$)|go\s+build(?:\s|$)|mvn\s+(?:package|install|compile)(?:\s|$)|(?:\.\/)?gradlew?\s+(?:build|assemble|check)(?:\s|$)|dotnet\s+build(?:\s|$)|cmake\s+--build(?:\s|$))/i
+
+const CONTAINER_BASES = new Set(["docker", "docker-compose", "podman", "podman-compose", "kubectl", "helm", "nerdctl", "ctr", "buildah", "skopeo", "oc"])
+const DOCKER_READ_ONLY = new Set(["ps", "logs", "images", "inspect", "version", "info", "stats"])
+const COMPOSE_READ_ONLY = new Set(["ps", "logs", "config"])
+const GROUP_READ_ONLY = new Set(["ls", "list", "inspect"])
+const KUBECTL_READ_ONLY = new Set(["get", "describe", "logs", "explain", "version", "api-resources"])
+const HELM_READ_ONLY = new Set(["list", "ls", "status", "get", "show", "version", "search", "history"])
+const INSPECT_READ_ONLY = new Set(["inspect", "ls", "version", "info"])
+
+/** Flags that consume the following token as their value before a container subcommand or inside it. */
+const CONTAINER_VALUE_FLAGS = new Set([
+	"-c",
+	"--config",
+	"-n",
+	"--namespace",
+	"--context",
+	"--kube-context",
+	"--kubeconfig",
+	"--cluster",
+	"-s",
+	"--server",
+	"--kube-apiserver",
+	"--user",
+	"--token",
+	"--as",
+	"--as-group",
+	"--certificate-authority",
+	"--client-certificate",
+	"--client-key",
+	"--request-timeout",
+	"--cache-dir",
+	"--profile",
+	"--profile-output",
+	"-v",
+	"--log-level",
+	"-H",
+	"--host",
+	"--connection",
+	"--url",
+	"--identity",
+	"--root",
+	"--runroot",
+	"--storage-driver",
+	"--events-backend",
+	"--tmpdir",
+	"--cgroup-manager",
+	"--conmon",
+	"--module",
+	"--network-config-dir",
+	"-f",
+	"--file",
+	"-p",
+	"--project-name",
+	"--project-directory",
+	"--env-file",
+	"--ansi",
+	"--progress",
+	"--parallel",
+	"--registry-config",
+	"--repository-cache",
+	"--repository-config",
+	"--burst-limit",
+	"--qps",
+	"--kube-as-user",
+	"--kube-token",
+	"--address",
+])
+
+/** Positional tokens after the container command, skipping interspersed flags and their values. */
+function containerPositionals(tokens: readonly string[]): string[] {
+	const positionals: string[] = []
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!
+		if (token === "--") continue
+		if (token.startsWith("-") && token.length > 1) {
+			if (!token.includes("=") && CONTAINER_VALUE_FLAGS.has(token)) index += 1
+			continue
+		}
+		positionals.push(token.toLowerCase())
+	}
+	return positionals
+}
+
+/** Container families stay delegable except for their read-only query subcommands. */
+function classifyContainerTokens(tokens: readonly string[]): WorkKind | undefined {
+	if (tokens.length === 0) return undefined
+	const head = baseCommand(tokens[0]!)
+	if (!CONTAINER_BASES.has(head)) return undefined
+	const positionals = containerPositionals(tokens)
+	const sub = positionals[0]
+	if (head === "docker" || head === "podman") {
+		if (sub === "compose") {
+			const composeSub = positionals[1]
+			return composeSub !== undefined && COMPOSE_READ_ONLY.has(composeSub) ? "other" : "container"
+		}
+		if (sub === undefined) {
+			return tokens.slice(1).some((token) => token === "--version" || token === "-v") ? "other" : "container"
+		}
+		if (DOCKER_READ_ONLY.has(sub)) return "other"
+		if ((sub === "image" || sub === "network" || sub === "volume") && positionals[1] !== undefined) {
+			return GROUP_READ_ONLY.has(positionals[1]!) ? "other" : "container"
+		}
+		return "container"
+	}
+	if (head === "docker-compose" || head === "podman-compose") {
+		return sub !== undefined && COMPOSE_READ_ONLY.has(sub) ? "other" : "container"
+	}
+	if (head === "kubectl") {
+		if (sub !== undefined && KUBECTL_READ_ONLY.has(sub)) return "other"
+		if (sub === "config" && positionals[1] === "view") return "other"
+		return "container"
+	}
+	if (head === "helm") {
+		return sub !== undefined && HELM_READ_ONLY.has(sub) ? "other" : "container"
+	}
+	if (head === "ctr" || head === "buildah" || head === "skopeo") {
+		return sub !== undefined && INSPECT_READ_ONLY.has(sub) ? "other" : "container"
+	}
+	return "container"
+}
+
+function classifyMakeTokens(tokens: readonly string[]): WorkKind | undefined {
+	if (tokens.length === 0 || baseCommand(tokens[0]!) !== "make") return undefined
+	const targets: string[] = []
+	const takesArg = new Set(["-C", "-f", "-I", "-o", "-W"])
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index]!
+		if (token === "--") continue
+		if (token.startsWith("-")) {
+			if (takesArg.has(token)) index += 1
+			continue
+		}
+		if (ENV_ASSIGNMENT.test(token)) continue
+		targets.push(token.toLowerCase())
+	}
+	if (targets.some((target) => target === "test" || target === "check")) return "test"
+	const cleanupOnly = new Set(["clean", "distclean", "help"])
+	if (targets.length > 0 && targets.every((target) => cleanupOnly.has(target))) return "other"
+	return "build"
+}
+
+function classifyLeafTokens(tokens: readonly string[], command: string): ToolClassification {
+	const joined = tokens.join(" ")
+	const container = classifyContainerTokens(tokens)
+	if (container !== undefined) return { kind: container, delegable: container === "container", command }
+	if (TEST_COMMAND.test(joined)) return { kind: "test", delegable: true, command }
+	const make = classifyMakeTokens(tokens)
+	if (make !== undefined) return { kind: make, delegable: make !== "other", command }
+	if (BUILD_COMMAND.test(joined)) return { kind: "build", delegable: true, command }
+	return { kind: "other", delegable: false, command }
+}
 
 function classifyShell(command: string): ToolClassification {
-	for (const segment of commandSegments(command)) {
-		if (CONTAINER_COMMAND.test(segment)) return { kind: "container", delegable: true, command }
-		if (TEST_COMMAND.test(segment)) return { kind: "test", delegable: true, command }
-		if (BUILD_COMMAND.test(segment)) return { kind: "build", delegable: true, command }
+	for (const segment of tokenizeShellSegments(command)) {
+		for (const leaf of leafCommandsFromTokens(segment, 0)) {
+			if (leaf.length === 0) continue
+			const classification = classifyLeafTokens(leaf, command)
+			if (classification.delegable) return classification
+		}
 	}
 	return { kind: "other", delegable: false, command }
 }
