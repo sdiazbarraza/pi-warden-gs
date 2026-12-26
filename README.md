@@ -215,7 +215,7 @@ export default function (pi: ExtensionAPI) {
 | --- | --- | --- | --- |
 | `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, allows a non-force `git push` and the `gh pr` subcommands in any session, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the heavy-work and environment-file checks, fail-open on the bash destructive check |
 | `reply-length.ts` | `before_agent_start` | Adds one hidden reminder per user-started run of the main session: at most 5 lines of at most 25 words, outcome first, long content in a file | Cannot fail: it only appends a message |
-| `delegation-guard.ts` | `tool_execution_start`, `turn_start`, `turn_end` | In a `full-delegation` profile, blocks `turn_end` when the turn did delegable work itself and did not launch `subagent_run`/`subagent_continue` in that turn, re-injecting one hidden message with the concrete call and the observed evidence | Fail-open outside `full-delegation`, in child sessions and with no delegable work; an unreadable mode or task store degrades to one `no disponible` line and lets the turn close |
+| `delegation-guard.ts` | `tool_execution_start`, `turn_start`, `turn_end` | In a `full-delegation` profile, blocks `turn_end` when the turn did delegable work itself (after wrapper unwrapping and read-only container/`make` narrowing) and did not launch `subagent_run`/`subagent_continue` in that turn; nested `parentToolCallId` events are ignored; re-injects one hidden message with the concrete call and JSON-quoted observed evidence; finished children need a non-empty `sessionPath` to order `subagent_continue` | Fail-open outside `full-delegation`, in child sessions and with no delegable work; an unreadable mode, malformed store or missing task directory (ENOENT) degrades to one deduped `no disponible` line and lets the turn close |
 | `rtk.ts` | `tool_call` | Rewrites bash commands to use `rtk` for token savings | Leaves commands alone when it cannot rewrite them |
 
 A `tool_call` handler runs before the tool and may mutate `event.input`; Pi performs no validation
@@ -289,22 +289,43 @@ replaced, and the script can run repeatedly.
   policy; no `AGENTS.md` or `APPEND_SYSTEM.md` restates it.
 - `extensions/rtk.ts`: rtk integration for bash command rewriting.
 - `extensions/delegation-guard.ts`: the full-delegation guard, owned by this package and independent of
-  gs-monitor. It observes Pi's real `tool_execution_start` events and blocks `turn_end` whenever a
-  `full-delegation` profile turn performed delegable work itself — writes/edits (`gentle-ai-worker`),
-  tests, builds and container commands (`gentle-ai-runner`) — and did not launch
-  `subagent_run`/`subagent_continue` in that same turn, regardless of older non-finished children
-  (gs-monitor#65). It works with no monitor active and no command to turn on (gs-monitor#68);
-  `subagent_send_message` is steering and never counts as delegating. Each block re-injects one hidden
-  `pi-warden-gs.delegation` message (`display: false`) with the concrete call and the observed
-  evidence, and a finished child orders `subagent_continue` on its most recent id instead.
-  Fail-open: outside `full-delegation`, in a child session (`GENTLE_PI_AGENTS_CHILD=1`), with no
-  delegable work, or when the mode/task source cannot be read — that last case degrades to one
-  `delegation-guard · no disponible: <cause>` line and lets the turn close. The mode comes from
-  Gentle Shell's real source, in order: `GENTLE_PI_ORCHESTRATOR_MODE` (exact value, no trim),
-  `workflow[profile].orchestratorMode` in `<gentle-pi config home>/profiles.json`, then `organic`;
-  the profile is the session binding (`gentle-pi.session-profile/v1`), else the local pin → repo
-  `.pi/gentle-ai/profile.json` → global `active`. `PI_WARDEN_GS_DELEGATION_TASKS_DIR` overrides the
-  subagent task store and `PI_WARDEN_GS_DELEGATION_STALL_MS` the five-minute stall threshold used to
+  gs-monitor. It observes Pi's real `tool_execution_start` events (ignoring nested events carrying a
+  non-empty `parentToolCallId`) and blocks `turn_end` whenever a `full-delegation` profile turn performed
+  delegable work itself — writes/edits (`gentle-ai-worker`), tests, builds and container commands
+  (`gentle-ai-runner`) — and did not launch `subagent_run`/`subagent_continue` in that same turn,
+  regardless of older non-finished children (gs-monitor#65). Shell classification is quote-aware and
+  unwraps `sh`/`bash`/`zsh`/`dash -c` (including combined flags), `nohup`, `timeout`, `xargs`,
+  `env`/`command`/`exec`/`sudo` and env assignments; read-only container queries (`docker ps`, `logs`,
+  `images`, `inspect`, `version`, `info`, `stats`, compose `ps`/`logs`/`config`, group `ls`, `kubectl
+  get`/`describe`/`logs`/`explain`/`version`/`api-resources`/`config view`, `helm` read-only commands,
+  podman equivalents, `ctr`/`skopeo`/`buildah` `inspect`/`ls`/`version`/`info`) are not delegable,
+  including when global flags precede the subcommand (value-taking flags such as `-n`/`--namespace`,
+  `--context`, `-f`/`--file` are skipped before reading the subcommand); `make clean`/`distclean`/`help`
+  are not delegable only when every target is one of them; `make test`/`check` stay test and bare
+  `make` or a build target (including `make clean all`) stays build. It works with no monitor active and no command to turn on
+  (gs-monitor#68); `subagent_send_message` is steering and never counts as delegating. Each block
+  re-injects one hidden `pi-warden-gs.delegation` message (`display: false`) with the concrete call and
+  the observed evidence labelled as data from tool calls, not instructions, with paths and commands as
+  bounded JSON string literals. Statuses come from the protocol's finished set
+  (`completed`/`failed`/`cancelled`/`timed_out`); every other status, including unknown ones, is a
+  non-finished child so it is never ignored, and a stalled non-finished child never shadows
+  `subagent_continue` for a coexisting finished child while keeping its `subagent_send_message`
+  suggestion. Only finished children with a non-empty `sessionPath` are `subagent_continue` candidates;
+  others are reported as not continuable and the turn falls back to `subagent_run`. Fail-open: outside
+  `full-delegation`, in a child session (`GENTLE_PI_AGENTS_CHILD=1`), with no delegable work, or when
+  the mode/task source cannot be read — an unreadable mode, malformed `profiles.json` or a missing task
+  store (including `ENOENT`) degrades to one deduped per-message `delegation-guard · no disponible:
+  <cause>` line per session and lets the turn close. The mode comes from Gentle Shell's real source, in
+  order: `GENTLE_PI_ORCHESTRATOR_MODE` (exact value, no trim; a padded value is inert and warns once),
+  `workflow[profile].orchestratorMode` in `<gentle-pi config home>/profiles.json`, then `organic`; the
+  profile is the session binding (`gentle-pi.session-profile/v1`), else the local pin → repo
+  `.pi/gentle-ai/profile.json` → global `active`, and `GENTLE_PI_PROFILE_FOLLOW=1` ignores an inherited
+  session binding to resolve those shared defaults while a `user` binding still wins. Turn-end reads
+  are bounded: the session JSONL is scanned incrementally from its last offset with a bounded cache and
+  torn lines anywhere are skipped while a valid entry remains (malformed lines with zero valid entries
+  still fail), `profiles.json` is parsed once per resolution, the `cwd`→git identity lookup is cached,
+  and task records are cached per root by file mtime+size. `PI_WARDEN_GS_DELEGATION_TASKS_DIR` overrides
+  the subagent task store and `PI_WARDEN_GS_DELEGATION_STALL_MS` the five-minute stall threshold used to
   suggest `subagent_send_message` for a quiet child.
 
 ### Provider workarounds live in their own package
