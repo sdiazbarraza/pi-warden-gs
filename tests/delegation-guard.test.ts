@@ -16,6 +16,7 @@ interface TaskFixture {
   id: string
   status?: string
   lastActivityAt?: number
+  sessionPath?: string | null
 }
 
 interface HarnessOptions {
@@ -40,7 +41,7 @@ interface Harness {
   notices: { message: string; level?: string }[]
   registeredCommands: string[]
   registeredTools: string[]
-  emitTool(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<void>
+  emitTool(toolName: string, args: Record<string, unknown>, toolCallId?: string, parentToolCallId?: string): Promise<void>
   turnStart(): Promise<void>
   turnEnd(): Promise<TurnEndResult | undefined>
   dispose(): void
@@ -160,7 +161,8 @@ async function activate(options: HarnessOptions = {}): Promise<Harness> {
         startedAt: lastActivityAt - 1000,
         endedAt: null,
         model: "m",
-        sessionPath: null,
+        sessionPath:
+          fixture.sessionPath === undefined ? join(base, "sessions", `${fixture.id}.jsonl`) : fixture.sessionPath,
         error: null,
         result: null,
         lastStep: "starting",
@@ -208,8 +210,18 @@ async function activate(options: HarnessOptions = {}): Promise<Harness> {
     notices,
     registeredCommands: [...pi.commands.keys()],
     registeredTools: [...pi.tools.keys()],
-    async emitTool(toolName, args, toolCallId = `call_${toolName}`) {
-      await pi.emit("tool_execution_start", { type: "tool_execution_start", toolCallId, toolName, args }, ctx)
+    async emitTool(toolName, args, toolCallId = `call_${toolName}`, parentToolCallId?: string) {
+      await pi.emit(
+        "tool_execution_start",
+        {
+          type: "tool_execution_start",
+          toolCallId,
+          toolName,
+          args,
+          ...(parentToolCallId === undefined ? {} : { parentToolCallId }),
+        },
+        ctx,
+      )
     },
     async turnStart() {
       await pi.emit("turn_start", { type: "turn_start" }, ctx)
@@ -442,6 +454,26 @@ test("S7: own work blocks even with older non-finished children; the quiet child
   })
 })
 
+test("S4 regression: a stalled non-finished child does not shadow subagent_continue for a coexisting finished child and keeps the send_message suggestion", async () => {
+  const idleAt = NOW - 10 * 60_000
+  await withHarness(
+    {
+      tasks: [
+        { id: "t-stalled", status: "running", lastActivityAt: idleAt },
+        { id: "t-finished", status: "completed", lastActivityAt: idleAt - 1000 },
+      ],
+    },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      const entry = injected(await harness.turnEnd())
+      assert.match(entry.content, /acción obligatoria: subagent_continue\(\{ task_id: "t-finished"/)
+      assert.match(entry.content, /subagentes no terminados de esta sesión: .*t-stalled/)
+      assert.match(entry.content, /subagent_send_message\(\{ task_id: "t-stalled"/)
+      assert.doesNotMatch(entry.content, /subagent_run/)
+    },
+  )
+})
+
 test("S7 regression: older queued, waiting and idle running children never order subagent_continue but still block a turn with own work", async () => {
   const idleAt = NOW - 10 * 60_000
   for (const status of ["queued", "waiting"] as const) {
@@ -536,6 +568,53 @@ test("S3: an unreadable task store degrades to no disponible and lets the turn c
   })
 })
 
+test("S10 regression: nested tool executions carrying a non-empty parentToolCallId are ignored", async () => {
+  await withHarness({}, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" }, "call_nested_write", "parent_call_1")
+    assert.equal(await harness.turnEnd(), undefined, "a nested write must not block")
+    assert.equal(degradations(harness).length, 0)
+
+    await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "delegate" }, "call_nested_run", "parent_call_1")
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.match(injected(await harness.turnEnd()).content, /subagent_run/, "a nested launch must not count as delegating")
+  })
+})
+
+test("S10 regression: GENTLE_PI_PROFILE_FOLLOW=1 ignores an inherited session binding but a user binding still wins", async () => {
+  const profiles = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "organic",
+    profiles: {
+      organic: { orchestrator: { model: "provider/model" } },
+      full: { orchestrator: { model: "provider/model" } },
+    },
+    workflow: {
+      organic: { orchestratorMode: "organic" },
+      full: { orchestratorMode: "full-delegation" },
+    },
+  }
+  await withHarness({ profiles, sessionBinding: { profile: "full", origin: "repo" } }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.match(injected(await harness.turnEnd()).content, /full-delegation/)
+  })
+  await withHarness(
+    { profiles, sessionBinding: { profile: "full", origin: "repo" }, extraEnv: { GENTLE_PI_PROFILE_FOLLOW: "1" } },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      assert.equal(await harness.turnEnd(), undefined, "follow=1 must resolve shared defaults (organic)")
+      assert.equal(degradations(harness).length, 0)
+    },
+  )
+  await withHarness(
+    { profiles, sessionBinding: { profile: "full", origin: "user" }, extraEnv: { GENTLE_PI_PROFILE_FOLLOW: "1" } },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      assert.match(injected(await harness.turnEnd()).content, /full-delegation/)
+    },
+  )
+})
+
 test("S4 regression: a torn final session line after a trailing newline is tolerated and keeps the profile binding", async () => {
   await withHarness(
     {
@@ -566,6 +645,32 @@ test("S4 regression: a torn final session line after a trailing newline is toler
 })
 
 // ---------------------------------------------------------------- S3: explicit classification and profile map
+
+test("S2 regression: a finished child without sessionPath is never ordered subagent_continue and falls back to subagent_run", async () => {
+  await withHarness(
+    { tasks: [{ id: "t-null", status: "completed", lastActivityAt: NOW, sessionPath: null }] },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      const entry = injected(await harness.turnEnd())
+      assert.doesNotMatch(entry.content, /subagent_continue/)
+      assert.match(entry.content, /subagent_run/)
+      assert.match(entry.content, /t-null/)
+      assert.match(entry.content, /no continuables/)
+      assert.equal(degradations(harness).length, 0)
+    },
+  )
+})
+
+test("S1 regression: a task status outside the finished protocol set is treated as non-finished and never ordered subagent_continue", async () => {
+  assert.deepEqual([...guardCore.FINISHED_TASK_STATUSES].sort(), ["cancelled", "completed", "failed", "timed_out"])
+  await withHarness({ tasks: [{ id: "t-stopped", status: "stopped", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    const content = injected(await harness.turnEnd()).content
+    assert.match(content, /subagentes no terminados de esta sesión: .*t-stopped/)
+    assert.match(content, /subagent_run/)
+    assert.doesNotMatch(content, /subagent_continue/)
+  })
+})
 
 test("S3: tool classification and work-profile map are explicit and cover writes, tests, builds, containers and reads", () => {
   assert.equal(guardCore.WORK_PROFILES.write, "gentle-ai-worker")
