@@ -19,7 +19,6 @@ import {
 	degradedLine,
 	delegationGuardDecision,
 	isDelegationLaunchEvent,
-	isMissing,
 	observeToolEvent,
 	readSubagentTasks,
 	resolveOrchestratorMode,
@@ -68,6 +67,13 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 	const observations: DelegationObservation[] = []
 	/** Whether the current turn launched `subagent_run`/`subagent_continue`. */
 	let delegatedInTurn = false
+	/** Warnings/degradations already reported in this session, so a persistent fault warns once. */
+	const notified = new Set<string>()
+	const notifyOnce = (ctx: GuardContext | undefined, message: string): void => {
+		if (notified.has(message)) return
+		notified.add(message)
+		notify(ctx, message, "warning")
+	}
 
 	pi.on("turn_start", () => {
 		observations.length = 0
@@ -109,16 +115,17 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 				...(ctx?.sessionManager?.getSessionFile?.() === undefined ? {} : { sessionFile: ctx.sessionManager.getSessionFile() }),
 			})
 			if (!mode.available) {
-				notify(ctx, degradedLine(COMMAND, `modo del perfil: ${mode.cause}`), "warning")
+				notifyOnce(ctx, degradedLine(COMMAND, `modo del perfil: ${mode.cause}`))
 				return undefined
 			}
+			if (mode.warning !== undefined) notifyOnce(ctx, mode.warning)
 			if (mode.mode !== "full-delegation") return undefined
 			let tasks: SubagentTask[] = []
 			try {
 				const root = resolveSubagentTasksRoot({ env, ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }) })
 				tasks = readSubagentTasks(root).filter((task) => task.parentSessionId === own)
 			} catch (error) {
-				if (!isMissing(error)) notify(ctx, degradedLine(COMMAND, `store de subagentes: ${causeOf(error)}`), "warning")
+				notifyOnce(ctx, degradedLine(COMMAND, `store de subagentes: ${causeOf(error)}`))
 				return undefined
 			}
 			const decision = delegationGuardDecision({
@@ -141,7 +148,7 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 			const entries = Array.isArray(event?.entries) ? [...event.entries, entry] : [entry]
 			return decision.block ? { entries, continue: true } : { entries }
 		} catch (error) {
-			notify(ctx, degradedLine(COMMAND, causeOf(error)), "warning")
+			notifyOnce(ctx, degradedLine(COMMAND, causeOf(error)))
 			return undefined
 		}
 	})
