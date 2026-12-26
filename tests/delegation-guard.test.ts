@@ -331,3 +331,259 @@ test("S3: reads, searches and non-delegable shell commands never block, even in 
     })
   }
 })
+
+// ---------------------------------------------------------------- S4: real mode source and fail-open
+
+test("S4: organic profile and unknown profile mode never block; the exact env override activates full-delegation", async () => {
+  const organic = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "current",
+    profiles: { current: { orchestrator: { model: "provider/model" } } },
+    workflow: { current: { orchestratorMode: "organic" } },
+  }
+  await withHarness({ profiles: organic }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+  await withHarness({ profiles: organic, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: "full-delegation" } }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    injected(await harness.turnEnd())
+  })
+  await withHarness({ profiles: organic, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: "not-a-mode" } }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined)
+  })
+})
+
+test("S4 regression: GENTLE_PI_ORCHESTRATOR_MODE with surrounding spaces is inert like gentle-pi", async () => {
+  const organic = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "organic",
+    profiles: { organic: { orchestrator: { model: "provider/model" } } },
+    workflow: { organic: { orchestratorMode: "organic" } },
+  }
+  await withHarness({ profiles: organic, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: " full-delegation " } }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined, "a spaced full-delegation env value must stay inert")
+  })
+  await withHarness(
+    { sessionBinding: { profile: "full" }, extraEnv: { GENTLE_PI_ORCHESTRATOR_MODE: " organic " } },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      assert.match(injected(await harness.turnEnd()).content, /full-delegation/)
+    },
+  )
+})
+
+test("S4: the session profile binding and the repo pin select the mode over the global active profile", async () => {
+  const profiles = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "organic",
+    profiles: {
+      organic: { orchestrator: { model: "provider/model" } },
+      full: { orchestrator: { model: "provider/model" } },
+    },
+    workflow: {
+      organic: { orchestratorMode: "organic" },
+      full: { orchestratorMode: "full-delegation" },
+    },
+  }
+  await withHarness({ profiles, sessionBinding: { profile: "full" } }, async (harness) => {
+    await harness.emitTool("edit", { path: "src/a.ts", edits: [] })
+    assert.match(injected(await harness.turnEnd()).content, /gentle-ai-worker/)
+  })
+  await withHarness({ profiles, repoPin: "full" }, async (harness) => {
+    await harness.emitTool("edit", { path: "src/a.ts", edits: [] })
+    assert.match(injected(await harness.turnEnd()).content, /gentle-ai-worker/)
+  })
+})
+
+test("S3/S7: an unreadable mode degrades to one no disponible line with the cause and lets the turn close even with older running children", async () => {
+  await withHarness({ profiles: "{ esto no es json", tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined)
+    const line = degradations(harness).at(-1)?.message ?? ""
+    assert.match(line, /^delegation-guard · no disponible: /)
+    assert.match(line, /profiles\.json|JSON|Unexpected/)
+  })
+})
+
+// ---------------------------------------------------------------- S7: live subagents vs continue
+
+test("S7: own work blocks even with older non-finished children; the quiet child only gets a send_message suggestion; finished children demand executable subagent_continue", async () => {
+  const idleAt = NOW - 10 * 60_000
+  await withHarness({ tasks: [{ id: "t-live", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    const content = injected(await harness.turnEnd()).content
+    assert.match(content, /subagent_run/)
+    assert.match(content, /gentle-ai-worker/)
+    assert.match(content, /t-live/)
+    assert.doesNotMatch(content, /subagent_continue/)
+  })
+  await withHarness({ tasks: [{ id: "t-idle", status: "running", lastActivityAt: idleAt }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    const content = injected(await harness.turnEnd()).content
+    assert.match(content, /subagent_send_message/)
+    assert.match(content, /urgent: true/)
+    assert.match(content, /t-idle/)
+    assert.match(content, /subagent_run/)
+    assert.doesNotMatch(content, /subagent_continue/)
+  })
+  await withHarness({ tasks: [{ id: "t-done", status: "completed", lastActivityAt: idleAt }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    const content = injected(await harness.turnEnd()).content
+    assert.match(content, /subagent_continue/)
+    assert.match(content, /t-done/)
+    assert.doesNotMatch(content, /subagent_run/)
+  })
+})
+
+test("S7 regression: older queued, waiting and idle running children never order subagent_continue but still block a turn with own work", async () => {
+  const idleAt = NOW - 10 * 60_000
+  for (const status of ["queued", "waiting"] as const) {
+    await withHarness({ tasks: [{ id: `t-${status}`, status, lastActivityAt: idleAt }] }, async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      const content = injected(await harness.turnEnd()).content
+      assert.doesNotMatch(content, /subagent_continue/)
+      assert.match(content, /subagent_run/)
+      assert.match(content, new RegExp(`t-${status}`))
+    })
+  }
+  await withHarness({ tasks: [{ id: "t-running-idle", status: "running", lastActivityAt: idleAt }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    const content = injected(await harness.turnEnd()).content
+    assert.doesNotMatch(content, /subagent_continue/)
+    assert.match(content, /subagent_run/)
+    assert.match(content, /subagent_send_message/)
+    assert.match(content, /urgent:\s*true/)
+    assert.match(content, /t-running-idle/)
+  })
+})
+
+test("S7: a turn that launched subagent_run or subagent_continue is not blocked even with older running children", async () => {
+  for (const launch of ["subagent_run", "subagent_continue"] as const) {
+    await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      await harness.emitTool(launch, { agent: "gentle-ai-worker", task: "delegate", task_id: "t-old" }, `call_${launch}`)
+      assert.equal(await harness.turnEnd(), undefined, `${launch} in the same turn must not block`)
+      assert.equal(degradations(harness).length, 0)
+    })
+  }
+})
+
+test("S3/S7: subagent_send_message alone does not count as delegating the turn", async () => {
+  await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    await harness.emitTool("subagent_send_message", { task_id: "t-old", message: "ping" })
+    const content = injected(await harness.turnEnd()).content
+    assert.match(content, /subagent_run/)
+    assert.match(content, /src\/a\.ts/)
+  })
+})
+
+test("S7: delegation in an earlier turn or before turn_start does not cover a later turn with own work", async () => {
+  await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "delegate" })
+    assert.equal(await harness.turnEnd(), undefined, "a turn with no delegable work closes")
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.match(injected(await harness.turnEnd()).content, /src\/a\.ts/)
+  })
+  await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "delegate" })
+    await harness.turnStart()
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.match(injected(await harness.turnEnd()).content, /subagent_run/)
+  })
+})
+
+test("S3: a full-delegation turn with no delegable work closes even when older children are running", async () => {
+  await withHarness({ tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("read", { path: "src/a.ts" })
+    assert.equal(await harness.turnEnd(), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+})
+
+// ---------------------------------------------------------------- S3: store failures, child sessions and unchanged turns
+
+test("S3: an unreadable task store degrades to no disponible and lets the turn close; child sessions and empty turns stay open", async () => {
+  await withHarness(
+    {
+      writeTasksDir(tasks) {
+        writeFileSync(join(tasks, "broken.json"), "{ no es json")
+      },
+    },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      assert.equal(await harness.turnEnd(), undefined)
+      const line = degradations(harness).at(-1)?.message ?? ""
+      assert.match(line, /^delegation-guard · no disponible: /)
+      assert.match(line, /broken\.json|JSON|Unexpected/)
+    },
+  )
+  await withHarness({}, async (harness) => {
+    assert.equal(await harness.turnEnd(), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+  await withHarness({ extraEnv: { GENTLE_PI_AGENTS_CHILD: "1" }, tasks: [{ id: "t-old", status: "running", lastActivityAt: NOW }] }, async (harness) => {
+    await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+    assert.equal(await harness.turnEnd(), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+})
+
+test("S4 regression: a torn final session line after a trailing newline is tolerated and keeps the profile binding", async () => {
+  await withHarness(
+    {
+      sessionBinding: { profile: "full" },
+      profiles: {
+        kind: "gentle-pi.agent_model_profiles",
+        version: 1,
+        active: "organic",
+        profiles: {
+          organic: { orchestrator: { model: "provider/model" } },
+          full: { orchestrator: { model: "provider/model" } },
+        },
+        workflow: {
+          organic: { orchestratorMode: "organic" },
+          full: { orchestratorMode: "full-delegation" },
+        },
+      },
+      appendSession: '{"type":"custom","id":"torn","parentId":"e1","data":\n',
+    },
+    async (harness) => {
+      await harness.emitTool("write", { path: "src/a.ts", content: "x" })
+      const content = injected(await harness.turnEnd()).content
+      assert.match(content, /full-delegation/)
+      assert.match(content, /gentle-ai-worker/)
+      assert.doesNotMatch(JSON.stringify(harness.notices), /archivo de sesión ilegible/)
+    },
+  )
+})
+
+// ---------------------------------------------------------------- S3: explicit classification and profile map
+
+test("S3: tool classification and work-profile map are explicit and cover writes, tests, builds, containers and reads", () => {
+  assert.equal(guardCore.WORK_PROFILES.write, "gentle-ai-worker")
+  assert.equal(guardCore.WORK_PROFILES.test, "gentle-ai-runner")
+  assert.equal(guardCore.WORK_PROFILES.build, "gentle-ai-runner")
+  assert.equal(guardCore.WORK_PROFILES.container, "gentle-ai-runner")
+  assert.equal(guardCore.WORK_PROFILES.read, "gentle-ai-explore")
+
+  const write = guardCore.classifyToolEvent({ toolName: "write", args: { path: `${CWD}/src/a.ts` } }, CWD)
+  assert.deepEqual({ kind: write?.kind, delegable: write?.delegable, path: write?.path }, { kind: "write", delegable: true, path: "src/a.ts" })
+  const edit = guardCore.classifyToolEvent({ toolName: "edit", args: { path: "src/b.ts" } }, CWD)
+  assert.deepEqual({ kind: edit?.kind, delegable: edit?.delegable, path: edit?.path }, { kind: "write", delegable: true, path: "src/b.ts" })
+  const testCall = guardCore.classifyToolEvent({ toolName: "bash", args: { command: "npm test" } }, CWD)
+  assert.deepEqual({ kind: testCall?.kind, delegable: testCall?.delegable, command: testCall?.command }, { kind: "test", delegable: true, command: "npm test" })
+  assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "pnpm build" } }, CWD)?.kind, "build")
+  assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "kubectl get pods" } }, CWD)?.kind, "container")
+  const read = guardCore.classifyToolEvent({ toolName: "read", args: { path: "src/a.ts" } }, CWD)
+  assert.equal(read?.kind, "read")
+  assert.equal(read?.delegable, false)
+  assert.equal(guardCore.classifyToolEvent({ toolName: "bash", args: { command: "git status" } }, CWD)?.delegable, false)
+})
