@@ -2,7 +2,8 @@
 
 A [Pi](https://github.com/gentleman-programming/pi) package with the author's harness guards, gates
 and workarounds for Gentle AI workflows: it blocks destructive commands, keeps delivery and heavy
-work in the right subagent, protects environment files, keeps the orchestrator's replies short, and
+work in the right subagent, blocks a full-delegation turn that worked without delegating, protects
+environment files, keeps the orchestrator's replies short, and
 repairs a `gentle_review` START whose arguments arrived mangled.
 
 Version 3.0.0 retires the brief-review gate: a task is now specified by its GitHub issue, and the
@@ -18,7 +19,7 @@ session.
 ## Requirements
 
 - Pi (`pi` CLI). Most extensions assume [gentle-pi](https://www.npmjs.com/package/gentle-pi) and its
-  `gentle-ai-*` subagents; `safety-guard.ts` is the only piece that depends on them.
+  `gentle-ai-*` subagents; `safety-guard.ts` and `delegation-guard.ts` are the pieces that depend on them.
 - Claude Code, for the Claude Code side of the package (see [Claude Code](#claude-code)). That side
   needs Node >= 22 in `PATH` to run the hooks and `jq` for the installer; it does not need Pi or
   gentle-pi.
@@ -214,6 +215,7 @@ export default function (pi: ExtensionAPI) {
 | --- | --- | --- | --- |
 | `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, allows a non-force `git push` and the `gh pr` subcommands in any session, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the heavy-work and environment-file checks, fail-open on the bash destructive check |
 | `reply-length.ts` | `before_agent_start` | Adds one hidden reminder per user-started run of the main session: at most 5 lines of at most 25 words, outcome first, long content in a file | Cannot fail: it only appends a message |
+| `delegation-guard.ts` | `tool_execution_start`, `turn_start`, `turn_end` | In a `full-delegation` profile, blocks `turn_end` when the turn did delegable work itself and did not launch `subagent_run`/`subagent_continue` in that turn, re-injecting one hidden message with the concrete call and the observed evidence | Fail-open outside `full-delegation`, in child sessions and with no delegable work; an unreadable mode or task store degrades to one `no disponible` line and lets the turn close |
 | `rtk.ts` | `tool_call` | Rewrites bash commands to use `rtk` for token savings | Leaves commands alone when it cannot rewrite them |
 
 A `tool_call` handler runs before the tool and may mutate `event.input`; Pi performs no validation
@@ -286,6 +288,24 @@ replaced, and the script can run repeatedly.
   per line, outcome first and long content in a file. The reminder is the single home of that
   policy; no `AGENTS.md` or `APPEND_SYSTEM.md` restates it.
 - `extensions/rtk.ts`: rtk integration for bash command rewriting.
+- `extensions/delegation-guard.ts`: the full-delegation guard, owned by this package and independent of
+  gs-monitor. It observes Pi's real `tool_execution_start` events and blocks `turn_end` whenever a
+  `full-delegation` profile turn performed delegable work itself — writes/edits (`gentle-ai-worker`),
+  tests, builds and container commands (`gentle-ai-runner`) — and did not launch
+  `subagent_run`/`subagent_continue` in that same turn, regardless of older non-finished children
+  (gs-monitor#65). It works with no monitor active and no command to turn on (gs-monitor#68);
+  `subagent_send_message` is steering and never counts as delegating. Each block re-injects one hidden
+  `pi-warden-gs.delegation` message (`display: false`) with the concrete call and the observed
+  evidence, and a finished child orders `subagent_continue` on its most recent id instead.
+  Fail-open: outside `full-delegation`, in a child session (`GENTLE_PI_AGENTS_CHILD=1`), with no
+  delegable work, or when the mode/task source cannot be read — that last case degrades to one
+  `delegation-guard · no disponible: <cause>` line and lets the turn close. The mode comes from
+  Gentle Shell's real source, in order: `GENTLE_PI_ORCHESTRATOR_MODE` (exact value, no trim),
+  `workflow[profile].orchestratorMode` in `<gentle-pi config home>/profiles.json`, then `organic`;
+  the profile is the session binding (`gentle-pi.session-profile/v1`), else the local pin → repo
+  `.pi/gentle-ai/profile.json` → global `active`. `PI_WARDEN_GS_DELEGATION_TASKS_DIR` overrides the
+  subagent task store and `PI_WARDEN_GS_DELEGATION_STALL_MS` the five-minute stall threshold used to
+  suggest `subagent_send_message` for a quiet child.
 
 ### Provider workarounds live in their own package
 
@@ -336,7 +356,8 @@ node --experimental-strip-types --test tests/*.test.ts
 
 They cover the destructive-command matcher, the delivery commands now allowed in any session, the
 environment-file rule, the heavy-work delegation, the removal of the brief gate, the migration of a
-previous install, the reply-length reminder, the profile switcher and the installer. Node's
+previous install, the reply-length reminder, the full-delegation guard, the profile switcher and the
+installer. Node's
 TypeScript stripping is experimental, so the flag is required on Node 22.
 
 ## Uninstall
