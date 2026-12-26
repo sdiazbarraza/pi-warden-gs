@@ -475,3 +475,236 @@ export function resolveOrchestratorMode(options: {
 	return { available: true, mode, source: "session_profile", profileName }
 }
 
+// ---------------------------------------------------------------- subagent task store
+
+/**
+ * The task store Gentle Shell writes one JSON file per subagent into:
+ * `$HOME/.gentle-shell/agent/gentle-agents/tasks`, or `<TASKS_DIR_ENV>` when set.
+ */
+export function resolveSubagentTasksRoot(options: { env?: DelegationEnv; homeDir?: string } = {}): string {
+	const env = options.env ?? process.env
+	const override = env[TASKS_DIR_ENV]?.trim()
+	if (override !== undefined && override.length > 0) return resolve(override)
+	const home = options.homeDir?.trim() || env.HOME?.trim() || homedir()
+	return join(home, ".gentle-shell", "agent", "gentle-agents", "tasks")
+}
+
+/**
+ * Every task record in the store. An unreadable directory or a malformed record throws so the caller reports one
+ * `no disponible` line with the cause instead of silently reporting "no subagents".
+ */
+export function readSubagentTasks(root: string): SubagentTask[] {
+	const tasks: SubagentTask[] = []
+	for (const name of readdirSync(root)) {
+		if (!name.endsWith(".json")) continue
+		tasks.push(readTask(root, name))
+	}
+	return tasks
+}
+
+function readTask(root: string, name: string): SubagentTask {
+	const file = join(root, name)
+	let text: string
+	let fileMtimeMs: number
+	try {
+		text = readFileSync(file, "utf8")
+		fileMtimeMs = Math.round(statSync(file).mtimeMs)
+	} catch (error) {
+		throw new Error(`${name}: ${causeOf(error)}`)
+	}
+	let parsed: unknown
+	try {
+		parsed = JSON.parse(text)
+	} catch (error) {
+		throw new Error(`${name}: ${causeOf(error)}`)
+	}
+	const record = (parsed as { task?: Record<string, unknown> } | null)?.task
+	if (record === undefined || record === null || typeof record !== "object") {
+		throw new Error(`${name}: no tiene un registro "task"`)
+	}
+	if (typeof record.id !== "string" || typeof record.status !== "string") {
+		throw new Error(`${name}: el registro "task" no trae id y status`)
+	}
+	const lastActivityAt = typeof record.lastActivityAt === "number" ? record.lastActivityAt : fileMtimeMs
+	return {
+		id: record.id,
+		status: record.status,
+		parentSessionId: typeof record.parentSessionId === "string" && record.parentSessionId.length > 0 ? record.parentSessionId : undefined,
+		lastActivityMs: Math.round(lastActivityAt),
+		fileMtimeMs,
+	}
+}
+
+/** A positive integer override from the environment, or `fallback` when absent, empty or not positive. */
+export function resolveStallThresholdMs(env: DelegationEnv | undefined): number {
+	const raw = env?.[STALL_MS_ENV]?.trim()
+	if (raw === undefined || raw.length === 0) return STALL_MS
+	const value = Number(raw)
+	if (!Number.isFinite(value) || value <= 0) return STALL_MS
+	return Math.floor(value)
+}
+
+/** Ids of `running` children with no observable change for at least the threshold. */
+function stalledTaskIds(tasks: readonly SubagentTask[], nowMs: number, thresholdMs: number): Set<string> {
+	const stalled = new Set<string>()
+	for (const task of tasks) {
+		if (task.status !== "running") continue
+		const lastChangeMs = Math.max(task.lastActivityMs, task.fileMtimeMs)
+		if (nowMs - lastChangeMs >= thresholdMs) stalled.add(task.id)
+	}
+	return stalled
+}
+
+// ---------------------------------------------------------------- obligation formatting
+
+export interface DelegationGuardDecision {
+	content: string
+	/** Whether `turn_end` must continue and block closing the turn; false is a non-blocking advisory. */
+	block: boolean
+	details: Record<string, unknown>
+}
+
+/** Gentle Shell's non-terminal task statuses (`FINISHED_STATUSES` is the complement). */
+const NON_FINISHED_TASK_STATUSES = new Set(["queued", "running", "waiting"])
+/** Gentle Shell's finished task statuses (`lib/agents-protocol.ts` `FINISHED_STATUSES`). */
+const FINISHED_TASK_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out"])
+
+function bounded(value: string, max = 400): string {
+	const line = value.replace(/\s+/g, " ").trim()
+	return line.length <= max ? line : `${line.slice(0, max - 1)}…`
+}
+
+function evidenceLine(observations: readonly DelegationObservation[]): string {
+	const parts = observations.map((observation) => {
+		if (observation.kind === "write") return `${observation.tool} ${observation.path ?? "(ruta no disponible)"}`
+		return `${observation.tool} \`${observation.command ?? "(comando no disponible)"}\``
+	})
+	return bounded(parts.join("; "), 600)
+}
+
+function observedSummary(observations: readonly DelegationObservation[]): string {
+	const writes = [...new Set(observations.filter((o) => o.kind === "write" && o.path !== undefined).map((o) => o.path as string))]
+	const commands = [
+		...new Set(observations.filter((o) => o.kind !== "write" && o.command !== undefined).map((o) => o.command as string)),
+	]
+	const parts: string[] = []
+	if (writes.length > 0) parts.push(`archivos ${writes.join(", ")}`)
+	if (commands.length > 0) parts.push(`comandos ${commands.join("; ")}`)
+	return bounded(parts.join(" · "), 300) || "trabajo observado en el turno"
+}
+
+function runCalls(observations: readonly DelegationObservation[]): string[] {
+	const calls: string[] = []
+	const writes = [...new Set(observations.filter((o) => o.kind === "write" && o.path !== undefined).map((o) => o.path as string))]
+	if (writes.length > 0) {
+		const task = `Retomar y completar los cambios que el orquestador hizo por sí mismo en ${writes.join(", ")}`
+		calls.push(
+			`subagent_run({ agent: ${JSON.stringify(WORK_PROFILES.write)}, task: ${JSON.stringify(task)}, allowed_edit_surfaces: ${JSON.stringify(writes)} })`,
+		)
+	}
+	for (const kind of ["test", "build", "container"] as const) {
+		const commands = [
+			...new Set(
+				observations
+					.filter((o) => o.kind === kind && o.command !== undefined)
+					.map((o) => o.command as string),
+			),
+		]
+		if (commands.length === 0) continue
+		const task = `Ejecutar y validar ${kind} que el orquestador ejecutó por sí mismo: ${commands.join("; ")}`
+		calls.push(`subagent_run({ agent: ${JSON.stringify(WORK_PROFILES[kind])}, task: ${JSON.stringify(task)} })`)
+	}
+	return calls
+}
+
+/**
+ * Decides the guard for one turn: no obligation when the mode is not full-delegation, when delegation was launched in
+ * this same turn (`subagent_run`/`subagent_continue`), or when no delegable work was observed. A turn with delegable
+ * work and no delegation launched in it always blocks, regardless of older non-finished children (gs-monitor#65):
+ * finished children demand `subagent_continue` on their most recent concrete id, otherwise the observed work becomes
+ * one concrete `subagent_run` per profile. A quiet `running` child still gets the non-blocking
+ * `subagent_send_message(... urgent: true)` suggestion with its concrete id inside the blocked message.
+ */
+export function delegationGuardDecision(options: {
+	observations: readonly DelegationObservation[]
+	mode: OrchestratorModeResolution
+	tasks: readonly SubagentTask[]
+	delegatedInTurn?: boolean
+	nowMs: number
+	thresholdMs?: number
+	command?: string
+}): DelegationGuardDecision | undefined {
+	const command = options.command ?? "delegation-guard"
+	if (!options.mode.available || options.mode.mode !== "full-delegation") return undefined
+	if (options.delegatedInTurn === true) return undefined
+	const observations = options.observations.filter((observation) => observation.kind !== undefined)
+	if (observations.length === 0) return undefined
+	const evidence = evidenceLine(observations)
+	const profile = options.mode.profileName === undefined ? "sin perfil" : options.mode.profileName
+	const sharedHeader = [
+		`perfil activo: ${profile} · fuente del modo: ${options.mode.source}`,
+		`evidencia observada: ${evidence}`,
+	]
+	const nonFinished = [...options.tasks].filter((task) => NON_FINISHED_TASK_STATUSES.has(task.status))
+	const unfinishedLines: string[] = []
+	if (nonFinished.length > 0) {
+		unfinishedLines.push(`subagentes no terminados de esta sesión: ${nonFinished.map((task) => task.id).join(", ")}`)
+		const stalled = stalledTaskIds(nonFinished, options.nowMs, options.thresholdMs ?? STALL_MS)
+		const quiet = nonFinished
+			.filter((task) => stalled.has(task.id))
+			.sort((left, right) => right.lastActivityMs - left.lastActivityMs || left.id.localeCompare(right.id))
+		const quietCandidate = quiet[0]
+		if (quietCandidate !== undefined) {
+			const message = `Retomar el trabajo pendiente (${observedSummary(observations)})`
+			const action = `subagent_send_message({ task_id: ${JSON.stringify(quietCandidate.id)}, message: ${JSON.stringify(message)}, urgent: true })`
+			unfinishedLines.push(`si el subagente ${quietCandidate.id} está quieto y querés intervenir: ${action}`)
+		}
+	}
+	const children = [...options.tasks]
+		.filter((task) => FINISHED_TASK_STATUSES.has(task.status))
+		.sort((left, right) => right.lastActivityMs - left.lastActivityMs || left.id.localeCompare(right.id))
+	const header = [
+		`${command} · full-delegation: el orquestador hizo trabajo delegable por sí mismo; no cierres el turno sin delegar`,
+		...sharedHeader,
+		...unfinishedLines,
+	]
+	const candidate = children[0]
+	if (candidate !== undefined) {
+		const prompt = `Retomar el trabajo pendiente que el orquestador hizo por sí mismo (${observedSummary(observations)})`
+		const action = `subagent_continue({ task_id: ${JSON.stringify(candidate.id)}, prompt: ${JSON.stringify(prompt)} })`
+		return {
+			content: [
+				...header,
+				`subagentes idle o detenidos de esta sesión: ${children.map((task) => task.id).join(", ")}`,
+				`acción obligatoria: ${action}`,
+			].join("\n"),
+			block: true,
+			details: {
+				delegationGuard: {
+					kind: "delegation-guard",
+					action: "continue",
+					taskId: candidate.id,
+					orchestratorMode: options.mode.mode,
+					profileName: options.mode.profileName,
+					evidence,
+				},
+			},
+		}
+	}
+	const calls = runCalls(observations)
+	if (calls.length === 0) return undefined
+	return {
+		content: [...header, `acción obligatoria: ${calls.join("; ")}`].join("\n"),
+		block: true,
+		details: {
+			delegationGuard: {
+				kind: "delegation-guard",
+				action: "run",
+				profiles: calls.map((call) => /agent: "([^"]+)"/.exec(call)?.[1]).filter((value): value is string => value !== undefined),
+				orchestratorMode: options.mode.mode,
+				profileName: options.mode.profileName,
+				evidence,
+			},
+		},
+	}
+}
