@@ -42,6 +42,12 @@ interface Harness {
   registeredCommands: string[]
   registeredTools: string[]
   emitTool(toolName: string, args: Record<string, unknown>, toolCallId?: string, parentToolCallId?: string): Promise<void>
+  emitToolCall(
+    toolName: string,
+    input: Record<string, unknown>,
+    toolCallId?: string,
+    parentToolCallId?: string,
+  ): Promise<unknown>
   appendSession(text: string): void
   turnStart(): Promise<void>
   turnEnd(): Promise<TurnEndResult | undefined>
@@ -224,6 +230,19 @@ async function activate(options: HarnessOptions = {}): Promise<Harness> {
         ctx,
       )
     },
+    async emitToolCall(toolName, input, toolCallId = `call_${toolName}`, parentToolCallId?: string) {
+      return (await pi.emit(
+        "tool_call",
+        {
+          type: "tool_call",
+          toolCallId,
+          toolName,
+          input,
+          ...(parentToolCallId === undefined ? {} : { parentToolCallId }),
+        },
+        ctx,
+      ))[0]
+    },
     appendSession(text: string) {
       if (sessionFile === undefined) throw new Error("the harness needs a sessionBinding to append session entries")
       appendFileSync(sessionFile, text)
@@ -264,6 +283,18 @@ function injected(result: unknown): { customType?: string; content: string; disp
   assert.equal(entry?.customType, DELEGATION_MESSAGE_TYPE)
   assert.equal(entry?.display, false, "the obligation must be hidden context (display: false)")
   return { customType: entry?.customType, content: String(entry?.content ?? ""), display: entry?.display, details: entry?.details }
+}
+
+interface BlockedToolCall {
+  block?: boolean
+  reason?: string
+}
+
+function blockedByToolCall(result: unknown): string {
+  const typed = result as BlockedToolCall | undefined
+  assert.equal(typed?.block, true, `expected tool_call to block, got ${JSON.stringify(result)}`)
+  assert.equal(typeof typed?.reason, "string")
+  return String(typed?.reason ?? "")
 }
 
 async function withHarness(options: HarnessOptions, run: (harness: Harness) => Promise<void>): Promise<void> {
@@ -934,4 +965,204 @@ test("S5 regression: shell classifier unwraps wrappers and narrows read-only con
   }
 
   assert.equal(classify('echo "npm test; docker ps"')?.delegable, false, "quoted command text is not a real segment")
+})
+
+// ---------------------------------------------------------------- #53 S1-S7: pre-tool guard
+
+test("S1: full-delegation blocks delegable tool_call writes and edits before execution with the concrete worker call and observed tool", async () => {
+  await withHarness({}, async (harness) => {
+    const writeReason = blockedByToolCall(
+      await harness.emitToolCall("write", { path: `${harness.cwd}/src/a.ts`, content: "x" }, "call_w"),
+    )
+    assert.match(writeReason, /herramienta observada: write "src\/a\.ts"/)
+    assert.match(writeReason, /subagent_run\(\{ agent: "gentle-ai-worker", task: /)
+    assert.match(writeReason, /allowed_edit_surfaces: \["src\/a\.ts"\]/)
+    assert.doesNotMatch(writeReason, /subagent_continue/)
+
+    const editReason = blockedByToolCall(
+      await harness.emitToolCall("edit", { path: "src/b.ts", edits: [] }, "call_e"),
+    )
+    assert.match(editReason, /herramienta observada: edit "src\/b\.ts"/)
+    assert.match(editReason, /agent: "gentle-ai-worker"/)
+    assert.match(editReason, /allowed_edit_surfaces: \["src\/b\.ts"\]/)
+  })
+})
+
+test("S1: full-delegation blocks delegable shell tool_call commands including wrappers while non-delegable bash stays allowed", async () => {
+  for (const [command, kind] of [
+    ["npm test", /test/],
+    ["npm run build", /build/],
+    ["docker compose up -d", /container/],
+    ['sh -c "npm test"', /test/],
+    ["bash -lc 'docker compose up -d'", /container/],
+  ] as const) {
+    await withHarness({}, async (harness) => {
+      const reason = blockedByToolCall(await harness.emitToolCall("bash", { command }, "call_bash"))
+      assert.match(reason, /herramienta observada: bash /)
+      assert.ok(reason.includes(JSON.stringify(command)), `observed command missing from reason: ${reason}`)
+      assert.match(reason, /subagent_run\(\{ agent: "gentle-ai-runner", task: /)
+      assert.match(reason, kind)
+    })
+  }
+  for (const command of ["git status --short && cat README.md", "docker ps", "make clean"]) {
+    await withHarness({}, async (harness) => {
+      assert.equal(await harness.emitToolCall("bash", { command }, "call_allowed"), undefined, `${command} must pass`)
+      assert.equal(degradations(harness).length, 0)
+    })
+  }
+})
+
+test("S2: delegable tool calls pass after a launch on tool_call or tool_execution_start, reset at turn_start, and send_message never counts", async () => {
+  for (const launch of ["subagent_run", "subagent_continue"] as const) {
+    await withHarness({}, async (harness) => {
+      await harness.emitToolCall(launch, { agent: "gentle-ai-worker", task: "x", task_id: "t" }, "call_launch")
+      assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w"), undefined)
+      assert.equal(await harness.emitToolCall("bash", { command: "npm test" }, "call_b"), undefined)
+      assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_r"), undefined)
+      await harness.turnStart()
+      blockedByToolCall(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w2"))
+    })
+  }
+  await withHarness({}, async (harness) => {
+    await harness.emitTool("subagent_run", { agent: "gentle-ai-worker", task: "x" }, "call_launch")
+    assert.equal(await harness.emitToolCall("edit", { path: "src/a.ts" }, "call_e"), undefined)
+  })
+  await withHarness({}, async (harness) => {
+    await harness.emitToolCall("subagent_send_message", { task_id: "t", message: "ping" }, "call_msg")
+    blockedByToolCall(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w"))
+  })
+})
+
+test("S3: reads and searches pass until the default exploration burst of 4 and the fourth blocks naming gentle-ai-explore", async () => {
+  await withHarness({}, async (harness) => {
+    assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_1"), undefined)
+    assert.equal(await harness.emitToolCall("grep", { pattern: "x" }, "call_2"), undefined)
+    assert.equal(await harness.emitToolCall("find", { pattern: "*.ts" }, "call_3"), undefined)
+    const reason = blockedByToolCall(await harness.emitToolCall("ls", { path: "." }, "call_4"))
+    assert.match(reason, /herramienta observada: ls /)
+    assert.match(reason, /subagent_run\(\{ agent: "gentle-ai-explore"/)
+  })
+})
+
+test("S3: the exploration burst threshold is configurable, resets at turn_start, and reads pass after a launch", async () => {
+  await withHarness({ extraEnv: { PI_WARDEN_GS_DELEGATION_EXPLORE_BURST: "2" } }, async (harness) => {
+    assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_1"), undefined)
+    const reason = blockedByToolCall(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_2"))
+    assert.match(reason, /gentle-ai-explore/)
+    await harness.turnStart()
+    assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_3"), undefined)
+    blockedByToolCall(await harness.emitToolCall("grep", { pattern: "x" }, "call_4"))
+    await harness.turnStart()
+    await harness.emitToolCall("subagent_run", { agent: "gentle-ai-explore", task: "x" }, "call_launch")
+    for (let index = 0; index < 5; index += 1) {
+      assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, `call_after_${index}`), undefined)
+    }
+  })
+  for (const raw of ["0", "abc", "", "2.5"] as const) {
+    await withHarness({ extraEnv: { PI_WARDEN_GS_DELEGATION_EXPLORE_BURST: raw } }, async (harness) => {
+      for (let index = 0; index < 3; index += 1) {
+        assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, `call_${index}`), undefined)
+      }
+      blockedByToolCall(await harness.emitToolCall("find", { pattern: "*.ts" }, "call_4"))
+    })
+  }
+})
+
+test("S4: pre-tool guard fails open outside full-delegation, in child sessions, and with unreadable mode or store with deduped notices", async () => {
+  const organic = {
+    kind: "gentle-pi.agent_model_profiles",
+    version: 1,
+    active: "current",
+    profiles: { current: { orchestrator: { model: "provider/model" } } },
+    workflow: { current: { orchestratorMode: "organic" } },
+  }
+  await withHarness({ profiles: organic }, async (harness) => {
+    assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w"), undefined)
+    for (let index = 0; index < 6; index += 1) {
+      assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, `call_r${index}`), undefined)
+    }
+    assert.equal(degradations(harness).length, 0)
+  })
+  await withHarness({ extraEnv: { GENTLE_PI_AGENTS_CHILD: "1" } }, async (harness) => {
+    assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w"), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+  await withHarness({ profiles: "{ esto no es json" }, async (harness) => {
+    for (let index = 0; index < 2; index += 1) {
+      assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, `call_w${index}`), undefined)
+    }
+    const lines = degradations(harness)
+    assert.equal(lines.length, 1, `expected one deduped degradation, got ${JSON.stringify(lines)}`)
+    assert.match(lines[0]!.message, /^delegation-guard · no disponible: /)
+    assert.match(lines[0]!.message, /profiles\.json|JSON|Unexpected/)
+  })
+  await withHarness(
+    {
+      writeTasksDir(tasks) {
+        writeFileSync(join(tasks, "broken.json"), "{ no es json")
+      },
+    },
+    async (harness) => {
+      for (let index = 0; index < 2; index += 1) {
+        assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, `call_w${index}`), undefined)
+      }
+      const lines = degradations(harness)
+      assert.equal(lines.length, 1, `expected one deduped store degradation, got ${JSON.stringify(lines)}`)
+      assert.match(lines[0]!.message, /^delegation-guard · no disponible: /)
+      assert.match(lines[0]!.message, /broken\.json|JSON|Unexpected/)
+    },
+  )
+  const missing = join(tmpdir(), `pi-warden-gs-missing-pretool-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  await withHarness({ extraEnv: { PI_WARDEN_GS_DELEGATION_TASKS_DIR: missing } }, async (harness) => {
+    assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_w"), undefined)
+    assert.match(degradations(harness).at(-1)?.message ?? "", /ENOENT/)
+  })
+})
+
+test("S10: nested tool_call events with a parentToolCallId are ignored and never consume the exploration burst", async () => {
+  await withHarness({}, async (harness) => {
+    assert.equal(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_nested_w", "parent_1"), undefined)
+    await harness.emitToolCall("subagent_run", { agent: "gentle-ai-worker", task: "x" }, "call_nested_launch", "parent_1")
+    blockedByToolCall(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_real_w"))
+    await harness.turnStart()
+    for (let index = 0; index < 4; index += 1) {
+      assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, `call_nested_r${index}`, "parent_1"), undefined)
+    }
+    assert.equal(await harness.emitToolCall("read", { path: "src/a.ts" }, "call_real_r"), undefined)
+    assert.equal(degradations(harness).length, 0)
+  })
+})
+
+test("S4: a blocked tool_call records no observation for turn_end while the turn_end backstop still fires for executed work", async () => {
+  await withHarness({}, async (harness) => {
+    const reason = blockedByToolCall(await harness.emitToolCall("write", { path: "src/a.ts" }, "call_blocked"))
+    assert.match(reason, /gentle-ai-worker/)
+    assert.equal(await harness.turnEnd(), undefined, "a blocked tool_call must not leave an observation")
+    await harness.turnStart()
+    await harness.emitTool("write", { path: "src/a.ts" }, "call_exec")
+    const entry = injected(await harness.turnEnd())
+    assert.match(entry.content, /subagent_run/)
+    assert.match(entry.content, /src\/a\.ts/)
+  })
+})
+
+test("S5: classifyToolCallEvent reads input and shares classification and wrapper unwrapping with the turn-end guard", () => {
+  const write = guardCore.classifyToolCallEvent({ toolName: "write", input: { path: `${CWD}/src/a.ts` } }, CWD)
+  assert.deepEqual(
+    { kind: write?.kind, delegable: write?.delegable, path: write?.path },
+    { kind: "write", delegable: true, path: "src/a.ts" },
+  )
+  const wrapped = guardCore.classifyToolCallEvent({ toolName: "bash", input: { command: 'sh -c "npm test"' } }, CWD)
+  assert.equal(wrapped?.kind, "test")
+  assert.equal(wrapped?.delegable, true)
+  assert.equal(wrapped?.command, 'sh -c "npm test"')
+  const read = guardCore.classifyToolCallEvent({ toolName: "grep", input: { pattern: "x" } }, CWD)
+  assert.equal(read?.kind, "read")
+  assert.equal(read?.delegable, false)
+  assert.equal(guardCore.EXPLORE_BURST, 4)
+  assert.equal(guardCore.EXPLORE_BURST_ENV, "PI_WARDEN_GS_DELEGATION_EXPLORE_BURST")
+  assert.equal(guardCore.resolveExploreBurstThreshold({}), 4)
+  assert.equal(guardCore.resolveExploreBurstThreshold({ PI_WARDEN_GS_DELEGATION_EXPLORE_BURST: "2" }), 2)
+  assert.equal(guardCore.resolveExploreBurstThreshold({ PI_WARDEN_GS_DELEGATION_EXPLORE_BURST: "0" }), 4)
+  assert.equal(guardCore.resolveExploreBurstThreshold({ PI_WARDEN_GS_DELEGATION_EXPLORE_BURST: "abc" }), 4)
 })

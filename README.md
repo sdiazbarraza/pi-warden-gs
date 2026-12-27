@@ -215,7 +215,7 @@ export default function (pi: ExtensionAPI) {
 | --- | --- | --- | --- |
 | `safety-guard.ts` | `tool_call` | Blocks destructive bash commands, allows a non-force `git push` and the `gh pr` subcommands in any session, blocks heavy builds in the orchestrator, and blocks a command that names an environment file | Fail-**closed** on the heavy-work and environment-file checks, fail-open on the bash destructive check |
 | `reply-length.ts` | `before_agent_start` | Adds one hidden reminder per user-started run of the main session: at most 5 lines of at most 25 words, outcome first, long content in a file | Cannot fail: it only appends a message |
-| `delegation-guard.ts` | `tool_execution_start`, `turn_start`, `turn_end` | In a `full-delegation` profile, blocks `turn_end` when the turn did delegable work itself (after wrapper unwrapping and read-only container/`make` narrowing) and did not launch `subagent_run`/`subagent_continue` in that turn; nested `parentToolCallId` events are ignored; re-injects one hidden message with the concrete call and JSON-quoted observed evidence; finished children need a non-empty `sessionPath` to order `subagent_continue` | Fail-open outside `full-delegation`, in child sessions and with no delegable work; an unreadable mode, malformed store or missing task directory (ENOENT) degrades to one deduped `no disponible` line and lets the turn close |
+| `delegation-guard.ts` | `tool_call`, `tool_execution_start`, `turn_start`, `turn_end` | In a `full-delegation` profile, blocks delegable `tool_call` work (write/edit, tests, builds, containers, including wrapped shell commands) before execution until `subagent_run`/`subagent_continue` launches in that turn, caps read/search bursts with `gentle-ai-explore`, and keeps `turn_end` as the final backstop when the turn did delegable work itself (after wrapper unwrapping and read-only container/`make` narrowing) without a launch; nested `parentToolCallId` events are ignored; re-injects one hidden message with the concrete call and JSON-quoted observed evidence; finished children need a non-empty `sessionPath` to order `subagent_continue` | Fail-open outside `full-delegation`, in child sessions and with no delegable work; an unreadable mode, malformed store or missing task directory (ENOENT) degrades to one deduped `no disponible` line and lets the turn or tool call pass |
 | `rtk.ts` | `tool_call` | Rewrites bash commands to use `rtk` for token savings | Leaves commands alone when it cannot rewrite them |
 
 A `tool_call` handler runs before the tool and may mutate `event.input`; Pi performs no validation
@@ -289,8 +289,20 @@ replaced, and the script can run repeatedly.
   policy; no `AGENTS.md` or `APPEND_SYSTEM.md` restates it.
 - `extensions/rtk.ts`: rtk integration for bash command rewriting.
 - `extensions/delegation-guard.ts`: the full-delegation guard, owned by this package and independent of
-  gs-monitor. It observes Pi's real `tool_execution_start` events (ignoring nested events carrying a
-  non-empty `parentToolCallId`) and blocks `turn_end` whenever a `full-delegation` profile turn performed
+  gs-monitor. On Pi's `tool_call` event (before execution) it blocks delegable work in a `full-delegation`
+  turn — writes/edits (`gentle-ai-worker`), tests, builds and container commands (`gentle-ai-runner`),
+  including shell wrappers such as `sh -c` — whenever `subagent_run`/`subagent_continue` has not launched
+  yet in that turn, with a reason naming the observed tool call (`herramienta observada: ...`) and the
+  concrete `subagent_run(...)` call (agent, task and `allowed_edit_surfaces` for writes); the block resets
+  at `turn_start`, a launch observed on either `tool_call` or `tool_execution_start` lets later delegable
+  tools and reads pass for the rest of the turn, `subagent_send_message` never counts, and a call blocked
+  on `tool_call` records no observation that could re-block `turn_end`. Reads and searches (`grep`/`read`/
+  `find`/`ls`) stay allowed until an exploration burst threshold (default 4: three calls pass and the fourth
+  blocks with `subagent_run({ agent: "gentle-ai-explore", ... })`); `PI_WARDEN_GS_DELEGATION_EXPLORE_BURST`
+  sets a positive integer threshold, absent or invalid values fall back to 4, the count resets at
+  `turn_start`, and reads pass after a delegation launch. It also observes Pi's real
+  `tool_execution_start` events (ignoring nested events carrying a non-empty `parentToolCallId`) and keeps
+  `turn_end` as the final backstop whenever a `full-delegation` profile turn performed
   delegable work itself — writes/edits (`gentle-ai-worker`), tests, builds and container commands
   (`gentle-ai-runner`) — and did not launch `subagent_run`/`subagent_continue` in that same turn,
   regardless of older non-finished children (gs-monitor#65). Shell classification is quote-aware and
@@ -315,7 +327,8 @@ replaced, and the script can run repeatedly.
   `full-delegation`, in a child session (`GENTLE_PI_AGENTS_CHILD=1`), with no delegable work, or when
   the mode/task source cannot be read — an unreadable mode, malformed `profiles.json` or a missing task
   store (including `ENOENT`) degrades to one deduped per-message `delegation-guard · no disponible:
-  <cause>` line per session and lets the turn close. The mode comes from Gentle Shell's real source, in
+  <cause>` line per session and lets the turn close (the pre-tool guard also verifies the task store is
+  readable before blocking and fails open on tool calls). The mode comes from Gentle Shell's real source, in
   order: `GENTLE_PI_ORCHESTRATOR_MODE` (exact value, no trim; a padded value is inert and warns once),
   `workflow[profile].orchestratorMode` in `<gentle-pi config home>/profiles.json`, then `organic`; the
   profile is the session binding (`gentle-pi.session-profile/v1`), else the local pin → repo
