@@ -33,6 +33,12 @@ export const TASKS_DIR_ENV = "PI_WARDEN_GS_DELEGATION_TASKS_DIR"
 /** Override of the stall threshold used to suggest `subagent_send_message` for a quiet child. */
 export const STALL_MS_ENV = "PI_WARDEN_GS_DELEGATION_STALL_MS"
 
+/** Override of the read/search burst allowed in one full-delegation turn before delegating exploration. */
+export const EXPLORE_BURST_ENV = "PI_WARDEN_GS_DELEGATION_EXPLORE_BURST"
+
+/** Three read/search calls pass; the fourth blocks with `gentle-ai-explore`. */
+export const EXPLORE_BURST = 4
+
 /** Five minutes without an observable change: the default stall threshold. */
 export const STALL_MS = 5 * 60_000
 
@@ -495,6 +501,17 @@ export function classifyToolEvent(
 		return classifyShell(command)
 	}
 	return { kind: "other", delegable: false }
+}
+
+/**
+ * Classifies one Pi `tool_call` event. Its payload carries the tool input under `input` instead of `args`;
+ * classification and wrapper unwrapping stay delegated to `classifyToolEvent` so both guards share one source.
+ */
+export function classifyToolCallEvent(
+	event: { toolName?: unknown; input?: unknown },
+	cwd?: string,
+): ToolClassification | undefined {
+	return classifyToolEvent({ toolName: event.toolName, args: event.input }, cwd)
 }
 
 /** Turns one `tool_execution_start` payload into a delegable observation, or undefined for reads/other tools. */
@@ -974,6 +991,15 @@ function readTask(root: string, name: string, cache: Map<string, CachedTaskRecor
 	return task
 }
 
+/** A positive integer exploration burst override, or the default 4 when absent or invalid. */
+export function resolveExploreBurstThreshold(env: DelegationEnv | undefined): number {
+	const raw = env?.[EXPLORE_BURST_ENV]?.trim()
+	if (raw === undefined || !/^\d+$/.test(raw)) return EXPLORE_BURST
+	const value = Number(raw)
+	if (!Number.isSafeInteger(value) || value <= 0) return EXPLORE_BURST
+	return value
+}
+
 /** A positive integer override from the environment, or `fallback` when absent, empty or not positive. */
 export function resolveStallThresholdMs(env: DelegationEnv | undefined): number {
 	const raw = env?.[STALL_MS_ENV]?.trim()
@@ -1158,6 +1184,116 @@ export function delegationGuardDecision(options: {
 				orchestratorMode: options.mode.mode,
 				profileName: options.mode.profileName,
 				evidence,
+			},
+		},
+	}
+}
+
+// ---------------------------------------------------------------- pre-tool guard
+
+export interface PreToolGuardDecision {
+	block: true
+	reason: string
+	details: Record<string, unknown>
+}
+
+function observedToolCallLine(toolName: string, classification: ToolClassification): string {
+	if (classification.kind === "write" || classification.kind === "read") {
+		return `${toolName} ${evidenceLiteral(classification.path ?? "(ruta no disponible)")}`
+	}
+	if (classification.command !== undefined) return `${toolName} ${evidenceLiteral(classification.command)}`
+	return `${toolName} (entrada no disponible)`
+}
+
+function preToolRunCall(
+	classification: ToolClassification,
+	observed: string,
+): string {
+	const kind = classification.kind as DelegableKind
+	const agent = WORK_PROFILES[kind]
+	if (kind === "write") {
+		const surfaces = classification.path === undefined ? [] : [classification.path]
+		const task = `Realizar el cambio delegado observado en la herramienta ${observed}`
+		return `subagent_run({ agent: ${JSON.stringify(agent)}, task: ${JSON.stringify(task)}, allowed_edit_surfaces: ${JSON.stringify(surfaces)} })`
+	}
+	const task = `Ejecutar y validar el trabajo ${kind} observado en la herramienta ${observed}`
+	return `subagent_run({ agent: ${JSON.stringify(agent)}, task: ${JSON.stringify(task)} })`
+}
+
+function preToolExploreCall(classification: ToolClassification): string {
+	const target =
+		classification.path !== undefined
+			? ` en ${bounded(classification.path, 160)}`
+			: classification.command !== undefined
+				? ` sobre ${bounded(classification.command, 160)}`
+				: ""
+	const task = `Explorar el repositorio${target} y resumir los hallazgos antes de seguir`
+	return `subagent_run({ agent: ${JSON.stringify(WORK_PROFILES.read)}, task: ${JSON.stringify(task)} })`
+}
+
+/**
+ * Decides the pre-tool block for one classified `tool_call`: delegable work before any launch in the turn, or a
+ * read/search burst past the configured threshold. Fail-open for non-delegation modes and reads below threshold.
+ */
+export function preToolGuardDecision(options: {
+	toolName: string
+	classification: ToolClassification
+	mode: OrchestratorModeResolution
+	delegatedInTurn?: boolean
+	explorationCount?: number
+	exploreBurstThreshold?: number
+	command?: string
+}): PreToolGuardDecision | undefined {
+	const command = options.command ?? "delegation-guard"
+	if (!options.mode.available || options.mode.mode !== "full-delegation") return undefined
+	if (options.delegatedInTurn === true) return undefined
+	const observed = observedToolCallLine(options.toolName, options.classification)
+	const profile = options.mode.profileName === undefined ? "sin perfil" : options.mode.profileName
+	if (options.classification.kind === "read") {
+		const threshold = options.exploreBurstThreshold ?? EXPLORE_BURST
+		const count = options.explorationCount ?? 0
+		if (count < threshold) return undefined
+		const action = preToolExploreCall(options.classification)
+		return {
+			block: true,
+			reason: [
+				`${command} · full-delegation: ráfaga de exploración (${count}/${threshold}) sin delegar; no sigas leyendo por tu cuenta`,
+				`perfil activo: ${profile} · fuente del modo: ${options.mode.source}`,
+				`herramienta observada: ${observed}`,
+				`acción obligatoria: ${action}`,
+			].join("\n"),
+			details: {
+				delegationGuard: {
+					kind: "delegation-guard",
+					action: "explore",
+					profile: WORK_PROFILES.read,
+					orchestratorMode: options.mode.mode,
+					profileName: options.mode.profileName,
+					observed,
+					explorationCount: count,
+					threshold,
+				},
+			},
+		}
+	}
+	if (!options.classification.delegable) return undefined
+	const action = preToolRunCall(options.classification, observed)
+	return {
+		block: true,
+		reason: [
+			`${command} · full-delegation: el trabajo delegable se hace con subagent_run, no con la herramienta del orquestador`,
+			`perfil activo: ${profile} · fuente del modo: ${options.mode.source}`,
+			`herramienta observada: ${observed}`,
+			`acción obligatoria: ${action}`,
+		].join("\n"),
+		details: {
+			delegationGuard: {
+				kind: "delegation-guard",
+				action: "run",
+				profiles: [WORK_PROFILES[options.classification.kind as DelegableKind]],
+				orchestratorMode: options.mode.mode,
+				profileName: options.mode.profileName,
+				observed,
 			},
 		},
 	}

@@ -16,11 +16,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import {
 	CHILD_SESSION_ENV,
 	causeOf,
+	classifyToolCallEvent,
 	degradedLine,
 	delegationGuardDecision,
 	isDelegationLaunchEvent,
 	observeToolEvent,
+	preToolGuardDecision,
 	readSubagentTasks,
+	resolveExploreBurstThreshold,
 	resolveOrchestratorMode,
 	resolveStallThresholdMs,
 	resolveSubagentTasksRoot,
@@ -67,6 +70,10 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 	const observations: DelegationObservation[] = []
 	/** Whether the current turn launched `subagent_run`/`subagent_continue`. */
 	let delegatedInTurn = false
+	/** Read/search tool calls observed in the current turn (exploration burst counter). */
+	let explorationCount = 0
+	/** Tool call ids already blocked before execution, so a later execution event cannot re-observe them. */
+	const blockedToolCallIds = new Set<string>()
 	/** Warnings/degradations already reported in this session, so a persistent fault warns once. */
 	const notified = new Set<string>()
 	const notifyOnce = (ctx: GuardContext | undefined, message: string): void => {
@@ -78,7 +85,74 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 	pi.on("turn_start", () => {
 		observations.length = 0
 		delegatedInTurn = false
+		explorationCount = 0
+		blockedToolCallIds.clear()
 	})
+
+	// Blocks delegable work before execution and caps read/search bursts in full-delegation turns. Fail-open
+	// on every source it cannot prove, never throwing into Pi's tool call path.
+	pi.on(
+		"tool_call",
+		(
+			event: { toolName?: unknown; input?: unknown; toolCallId?: unknown; parentToolCallId?: unknown } | undefined,
+			ctx: GuardContext,
+		) => {
+			try {
+				const parentToolCallId = event?.parentToolCallId
+				if (typeof parentToolCallId === "string" && parentToolCallId.trim().length > 0) return undefined
+				const env = envAt()
+				if (env[CHILD_SESSION_ENV] === "1") return undefined
+				if (isDelegationLaunchEvent(event ?? {})) {
+					delegatedInTurn = true
+					return undefined
+				}
+				const classification = classifyToolCallEvent(event ?? {}, ctx?.cwd)
+				if (classification === undefined) return undefined
+				if (!classification.delegable && classification.kind !== "read") return undefined
+				if (delegatedInTurn) return undefined
+				const own = ownSessionId(ctx)
+				if (own === undefined) return undefined
+				const mode = resolveOrchestratorMode({
+					env,
+					...(ctx?.cwd === undefined ? {} : { cwd: ctx.cwd }),
+					...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+					...(ctx?.sessionManager?.getSessionFile?.() === undefined
+						? {}
+						: { sessionFile: ctx.sessionManager.getSessionFile() }),
+				})
+				if (!mode.available) {
+					notifyOnce(ctx, degradedLine(COMMAND, `modo del perfil: ${mode.cause}`))
+					return undefined
+				}
+				if (mode.warning !== undefined) notifyOnce(ctx, mode.warning)
+				if (mode.mode !== "full-delegation") return undefined
+				try {
+					const root = resolveSubagentTasksRoot({ env, ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }) })
+					readSubagentTasks(root).filter((task) => task.parentSessionId === own)
+				} catch (error) {
+					notifyOnce(ctx, degradedLine(COMMAND, `store de subagentes: ${causeOf(error)}`))
+					return undefined
+				}
+				if (classification.kind === "read") explorationCount += 1
+				const decision = preToolGuardDecision({
+					toolName: typeof event?.toolName === "string" ? event.toolName : "tool",
+					classification,
+					mode,
+					delegatedInTurn: false,
+					explorationCount,
+					exploreBurstThreshold: resolveExploreBurstThreshold(env),
+					command: COMMAND,
+				})
+				if (decision === undefined) return undefined
+				const callId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined
+				if (callId !== undefined && callId.length > 0) blockedToolCallIds.add(callId)
+				return { block: true, reason: decision.reason }
+			} catch (error) {
+				notifyOnce(ctx, degradedLine(COMMAND, causeOf(error)))
+				return undefined
+			}
+		},
+	)
 
 	// Observed always, regardless of any monitor being active (gs-monitor#68); reading Pi's real tool events,
 	// never the assistant's prose (gs-monitor#46).
@@ -88,6 +162,8 @@ export default function delegationGuard(pi: ExtensionAPI, options: DelegationGua
 			try {
 				const parentToolCallId = event.parentToolCallId
 				if (typeof parentToolCallId === "string" && parentToolCallId.trim().length > 0) return
+				const callId = typeof event.toolCallId === "string" ? event.toolCallId : undefined
+				if (callId !== undefined && blockedToolCallIds.has(callId)) return
 				if (isDelegationLaunchEvent(event)) delegatedInTurn = true
 				const observation = observeToolEvent(event, ctx?.cwd)
 				if (observation !== undefined) observations.push(observation)
